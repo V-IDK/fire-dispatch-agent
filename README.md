@@ -46,22 +46,22 @@ flowchart LR
         B --> C["Local Hybrid RAG<br/>(SCENE / ALIAS / WRITING / CASE)"]
         C --> D["Open Proposal Extractor<br/>& Compiler"]
         D --> E["Deterministic Admission Engine<br/>(Char-Slice Check + 7-Op DAG)"]
-        E --> F[("SQLite Event-Sourced<br/>Incident Ledger")]
+        E --> F[("storage/ Unified SQLite Hub<br/>(Event Ledger + Views + Reports<br/>+ Synthetic Sandbox + Group Chat)")]
         F --> G["Verified Report Renderer<br/>(T001 / T005 + Pending Checks)"]
+        G --> F
     end
 
     subgraph DOWN["Downstream: Command Q&A ReAct Agent"]
-        Q["Commander Query<br/>(Text / Voice)"] --> R["3-Tier Deterministic Router<br/>(YAML -> Bigram -> Hybrid KB)"]
+        Q["Commander Query<br/>(+ optional incident_id)"] --> R["3-Tier Deterministic Router<br/>(YAML -> Bigram -> Hybrid KB)"]
         R --> S["Section-Sliced SKILL Loader<br/>& sqlId Template Catalog"]
         S --> T["ReAct Agent + Message-Trim Hook"]
-        T --> U["AST-Guarded Read-Only SQL<br/>+ Group Chat Fusion"]
-        F --> U
-        SB[("Synthetic Multi-Source<br/>Command Sandbox DB")] --> U
+        T --> U["Upstream Fact/Evidence Tool<br/>+ AST-Guarded SQL + Group Chat"]
+        F <--> U
         U --> V["Streaming SSE Response<br/>(Thinking + Tables + Charts)"]
     end
 ```
 
-For detailed module boundaries and design decisions, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+For detailed module boundaries, engineering specifications, and progress tracking, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/roadmap.md](docs/roadmap.md).
 
 ---
 
@@ -69,20 +69,25 @@ For detailed module boundaries and design decisions, see [docs/ARCHITECTURE.md](
 
 ```text
 fire-dispatch-agent/
+├── AGENTS.md                # Repository rules, privacy red lines & session progress protocol
+├── CLAUDE.md                # Pointer to AGENTS.md for Claude-compatible tooling
 ├── configs/                 # 23-slot field definitions, routing scenario YAMLs, SKILL playbooks
 ├── data/
 │   ├── fixtures/            # Synthetic call transcripts & offline replay fixtures
 │   ├── knowledge/           # Sanitized local RAG corpus (SOPs, aliases, report rules, cases)
 │   └── sandbox/             # Synthetic SQLite seed scripts for command Q&A demo
 ├── docs/
-│   └── ARCHITECTURE.md      # Unified architecture & engineering specifications
+│   ├── ARCHITECTURE.md      # Unified 4-layer / 9-module architecture & guardrails
+│   └── roadmap.md           # Phased implementation checklist & live progress tracker
 ├── schemas/
 │   └── A_v2/                # Strict JSON Schema contracts for intake, admission & reporting
 ├── src/fire_dispatch_agent/
+│   ├── config.py            # Typed .env settings (offline / live modes)
 │   ├── llm/                 # OpenAI-compatible gateway, structured output, call ledger, offline mock
 │   ├── knowledge/           # Pure-Python local hybrid retriever (BM25 + optional embeddings)
+│   ├── storage/             # Unified SQLite hub keyed by incident_id (ledger + sandbox + group chat)
 │   ├── intake/              # Audio prep, optional ASR/diarization, speaker-role & proposal compiler
-│   ├── admission/           # Character-level evidence verifier, 7-op DAG engine, SQLite event store
+│   ├── admission/           # Character-level evidence verifier, 7-op DAG engine, 3-column projector
 │   ├── reporting/           # Numeric/district verifier & T001/T005 Markdown report renderer
 │   ├── command/             # 3-tier router, SKILL slicer, sqlId catalog, AST SQL guard, ReAct agent
 │   ├── api/                 # FastAPI + SSE streaming server
@@ -94,11 +99,13 @@ fire-dispatch-agent/
 
 ## Roadmap / 开发路线
 
-- [x] **Phase 0**: Repository scaffold, security `.gitignore`, unified architecture design
-- [ ] **Phase 1 — Core Contracts & Admission Engine**: Port & clean `A_v2` JSON Schemas, 23-slot anti-hallucination rules, character-level citation verifier, 7-op topological admission engine, and SQLite event-sourced ledger with offline tests
-- [ ] **Phase 2 — Zero-Dify Intake & Report Pipeline**: Unified OpenAI-compatible LLM gateway + offline replay mock, local hybrid retriever, speaker-role adjudicator, proposal compiler, and `T001`/`T005` report renderer
-- [ ] **Phase 3 — Command Q&A ReAct Agent & Synthetic Sandbox**: Synthetic firefighting SQLite + group-chat sandbox, 3-tier deterministic router, section-sliced `SKILL.md` loader, `sqlId` template catalog, `sqlglot` AST read-only SQL guard, and chart emitter
-- [ ] **Phase 4 — Unified CLI, FastAPI SSE Server & Evaluation Suite**: End-to-end `fda` CLI, streaming `/api/chat/stream` & `/api/intake` endpoints, and automated regression benchmark
+Detailed checklist and current status live in [docs/roadmap.md](docs/roadmap.md).
+
+- [x] **Phase 0**: Repository scaffold, security `.gitignore`, unified 4-layer architecture & governance docs
+- [ ] **Phase 1 — Core Contracts, Shared Event Ledger & Admission Engine**: `config.py`, `A_v2` JSON Schemas, 23-slot anti-hallucination rules, `storage/` append-only ledger, character-level citation verifier, and 7-op topological admission engine
+- [ ] **Phase 2 — Zero-Dify Upstream Intake & Verified Initial Reporting**: OpenAI-compatible LLM gateway + offline replay mock, local hybrid retriever, speaker-role adjudicator, proposal compiler, and `T001`/`T005` report renderer
+- [ ] **Phase 3 — Command Q&A ReAct Agent, Synthetic Sandbox & Upstream Fusion**: Synthetic firefighting SQLite + group-chat sandbox, 3-tier deterministic router, section-sliced `SKILL.md` loader, `sqlId` template catalog, `sqlglot` AST read-only SQL guard, upstream evidence/report tool, and chart emitter
+- [ ] **Phase 4 — Unified CLI, FastAPI SSE Server & Regression Benchmark**: End-to-end `fda` CLI, streaming `/api/chat/stream` & `/api/intake` endpoints, and automated offline regression suite
 
 ---
 
