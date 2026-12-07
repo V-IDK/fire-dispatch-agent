@@ -1,0 +1,77 @@
+[build-system]
+requires = ["setuptools>=69.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fire-dispatch-agent"
+version = "0.1.0"
+description = "End-to-end firefighting dispatch & command AI agent with character-level evidence-grounded admission, event sourcing, and multi-source Text-to-SQL command Q&A."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+authors = [
+  { name = "V-IDK" },
+]
+keywords = [
+  "firefighting",
+  "emergency-response",
+  "dispatch",
+  "llm-agent",
+  "event-sourcing",
+  "text-to-sql",
+  "anti-hallucination",
+  "rag",
+]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+# Core runtime stays lightweight and pure-Python wherever possible
+dependencies = [
+  "jsonschema>=4.23.0",
+  "pydantic>=2.9.0",
+  "pydantic-settings>=2.6.0",
+  "PyYAML>=6.0.2",
+  "sqlglot>=25.0.0",
+  "httpx>=0.27.0",
+]
+
+[project.optional-dependencies]
+api = [
+  "fastapi>=0.115.0",
+  "uvicorn[standard]>=0.32.0",
+  "sse-starlette>=2.1.0",
+]
+asr = [
+  "faster-whisper>=1.0.0",
+  "sherpa-onnx>=1.10.0",
+]
+dev = [
+  "pytest>=8.3.0",
+  "pytest-asyncio>=0.24.0",
+  "ruff>=0.8.0",
+]
+
+[project.scripts]
+fda = "fire_dispatch_agent.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]

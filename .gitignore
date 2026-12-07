@@ -1,0 +1,80 @@
+# =========================
+# Secrets & Local Overrides
+# =========================
+.env
+.env.*
+!.env.example
+*.dpapi.json
+*dify_key*.json
+*secret*.json
+*credentials*.json
+*.pem
+*.key
+application-local.yml
+application-local.yaml
+
+# =========================
+# Audio, Media & Model Weights
+# =========================
+*.wav
+*.mp3
+*.pcm
+*.m4a
+*.ogg
+*.amr
+*.aac
+*.flac
+*.mp4
+*.onnx
+*.bin
+*.pt
+*.pth
+*.safetensors
+*.gguf
+models/
+resources/speaker_diarization/
+data/call_recording/
+data/reviewed_calls/
+
+# =========================
+# Runtime Outputs & Databases
+# =========================
+output/
+process/
+runs/
+*.sqlite3
+*.sqlite
+*.db
+!data/sandbox/seed*.sql
+
+# =========================
+# Python
+# =========================
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+env/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# =========================
+# IDE, OS & Scratch
+# =========================
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+.tmp/
+*.tmp
+*.log
