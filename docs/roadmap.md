@@ -8,8 +8,8 @@
 
 | Field | Value |
 |---|---|
-| **Active Phase** | Phase 0 — Governance & Architecture Baseline |
-| **Completed Phases** | None (Phase 0 awaiting final review & push to `main`) |
+| **Active Phase** | Phase 1 — Core Contracts, Shared Event Ledger & Admission Engine |
+| **Completed Phases** | Phase 0 — Repository Scaffold & Governance Baseline |
 | **Next Recommended Task** | `P1.1` — Implement `config.py` + `schemas/A_v2/` + 23-slot `configs/field_definitions.csv` |
 | **Last Updated** | 2026-12-07 |
 
