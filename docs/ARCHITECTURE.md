@@ -1,35 +1,139 @@
 # Architecture Specification — Fire Dispatch Agent
 
-## 1. Design Goals
+> **Status**: Finalized Baseline (v0.1)  
+> **Scope**: Unified pure-Python firefighting dispatch & command AI agent, bridging upstream evidence-grounded call intake with downstream multi-source command Q&A via a shared `incident_id` storage hub.
 
-1. **Single Unified Pure-Python Runtime**: Merge the upstream call-intake/admission pipeline and downstream command Q&A ReAct agent into one cohesive Python (`>=3.11`) codebase.
-2. **Zero External Platform Lock-In**: Remove hard dependencies on Dify, Docker, intranet MySQL/MongoDB/SeaweedFS, and vendor-specific cloud ASR/LLM SDKs.
+---
+
+## 1. Design Goals & Principles
+
+1. **Single Unified Pure-Python Runtime (`>=3.11`)**: Unify the upstream emergency call intake/admission/reporting pipeline and the downstream command Q&A ReAct agent into one cohesive Python codebase.
+2. **Zero External Platform Lock-In**: Eliminate hard dependencies on Dify, Docker, intranet MySQL/MongoDB/SeaweedFS, and vendor-specific cloud LLM/ASR SDKs. Any OpenAI-compatible Chat Completions endpoint works in `live` mode.
 3. **Deterministic Guardrails Around Non-Deterministic LLMs**:
-   - Every factual claim extracted from an emergency call is bound to exact character offsets (`turn.text[start:end] == quote`).
-   - State mutations pass through a 7-operation topological state machine backed by an append-only SQLite event log.
-   - Command queries are routed deterministically (YAML scenario scoring → bigram canonical matching → local hybrid KB), grounded by curated `sqlId` templates, and verified by `sqlglot` AST read-only inspection.
-4. **Out-of-the-Box Reproducibility**: Provide a fully synthetic SQLite sandbox and deterministic offline replay mode so all tests and end-to-end demos execute without API keys or real incident data.
+   - **Evidence grounding**: Every extracted incident claim must map to exact character offsets (`0 <= start < end <= len(text)` and `turn.text[start:end] == quote`) and match the turn's adjudicated speaker role.
+   - **Event-sourced state machine**: State changes pass through a 7-operation topological DAG backed by an append-only SQLite event log with post-commit replay verification.
+   - **Anti-hallucination domain red lines**: 23 firefighting slots with explicit polarity preservation, `null != 0` casualty guards, numeric (Arabic + Chinese) cross-checks, and district-in-address containment checks.
+   - **Controlled Text-to-SQL**: Deterministic 3-tier routing, on-demand `SKILL.md` section slicing, parameterized `sqlId` templates, and `sqlglot` AST enforcement guaranteeing single-statement read-only SQL.
+4. **End-to-End `incident_id` Continuity**: Facts, raw transcript evidence, 3-column reportable views, and rendered initial reports written by the upstream intake pipeline are immediately queryable by the downstream command agent for the active `incident_id`.
+5. **Out-of-the-Box Offline Reproducibility**: Ship a fully synthetic SQLite sandbox and deterministic offline replay provider (`FDA_MODE=offline`) so all unit tests, integration tests, and CLI demos run with zero API keys and zero real incident data.
 
 ---
 
-## 2. Package Boundaries (`src/fire_dispatch_agent/`)
+## 2. Four-Layer System Skeleton (9 Modules)
 
-| Package | Responsibility |
-|---|---|
-| `config.py` | Typed environment configuration (`FDA_MODE=offline|live`, OpenAI-compatible endpoint, paths). |
-| `llm/` | Provider-agnostic OpenAI-compatible HTTP client (`httpx`), JSON Schema structured output helper, attempt call ledger, and deterministic offline replay provider. |
-| `knowledge/` | Pure-Python local hybrid retriever (BM25/lexical + optional OpenAI-compatible embeddings) with deterministic `rule_id` deduplication across `SCENE`, `ALIAS`, `WRITING`, `CASE`, and `SOP` corpora. |
-| `intake/` | Audio normalization (16kHz WAV), optional local ASR/diarization hooks, strict same-cluster speaker-role adjudication, and open-relation proposal compiler. |
-| `admission/` | Core deterministic engine: identity hash checks, character-level citation slice verification, 7-op DAG execution (`ADD`, `CORRECT`, `CONFIRM`, `RETRACT`, `UPDATE_EVENT_STATE`, `LINK_CONFLICT`, `NO_OP`), append-only SQLite event store, replay consistency verification, and 3-column reportable view (`current` / `unresolved` / `disputed`). |
-| `reporting/` | Post-admission numeric quantifier verification (Arabic + Chinese numerals), district containment validation, and `T001` / `T005` Markdown initial report rendering with *Pending Verification* items. |
-| `command/` | Multi-source ReAct command agent: 3-tier deterministic router, `SKILL.md` section slicer, `sqlId` parameterized SQL catalog, `sqlglot` AST read-only single-statement SQL guard, group-chat context fusion, structured chart emitter, and message-trimming memory hook. |
-| `api/` | FastAPI HTTP + SSE streaming server exposing intake, incident state inspection, and command Q&A endpoints. |
-| `cli.py` | Unified command-line interface (`fda replay`, `fda intake`, `fda chat`, `fda serve`). |
+```text
+┌─────────────────────────────────────────────────────────────────────────┐
+│  Layer 4: Unified Interfaces                                            │
+│     • cli.py   — CLI (`fda replay`, `fda intake`, `fda chat`, `serve`)  │
+│     • api/     — FastAPI + SSE streaming (thinking, tables, charts)     │
+├───────────────────────────────────┬─────────────────────────────────────┤
+│  Layer 3A: Upstream Intake        │  Layer 3B: Downstream Command       │
+│     • intake/     audio/turns,    │     • command/                      │
+│                   role guard,     │       - 3-tier deterministic router │
+│                   proposal build  │       - SKILL.md section slicer     │
+│     • admission/  char-slice chk, │       - sqlId template catalog      │
+│                   7-op DAG SM,    │       - sqlglot AST read-only guard │
+│                   3-column view   │       - upstream fact/evidence tool │
+│     • reporting/  num/district    │       - group-chat & chart fusion   │
+│                   T001/T005 draft │       - MessageTrimHook             │
+├───────────────────────────────────┴─────────────────────────────────────┤
+│  Layer 2: Shared Data Hub (`storage/`)                                  │
+│     • Unified SQLite engine keyed by `incident_id`:                     │
+│       (1) Append-only admission event ledger + 3-col view + reports     │
+│       (2) Synthetic command sandbox (incidents, units, stations,        │
+│           hydrants, key sites, historical stats)                        │
+│       (3) Incident group-chat messages (unretracted + media metadata)   │
+├─────────────────────────────────────────────────────────────────────────┤
+│  Layer 1: Shared Foundation                                             │
+│     • config.py   — Typed `.env` settings (`offline` / `live` modes)    │
+│     • llm/        — OpenAI-compatible gateway, call ledger, replay mock │
+│     • knowledge/  — Pure-Python local hybrid retriever (BM25 + opt emb) │
+└─────────────────────────────────────────────────────────────────────────┘
+```
 
 ---
 
-## 3. Data & Security Boundaries
+## 3. End-to-End Data Flow (`incident_id` Bridge)
 
-- **No Real Incident Data**: All fixtures, transcripts, database seeds, and knowledge documents in this repository are strictly synthetic or public-standard abstractions.
-- **No Hardcoded Secrets**: All credentials are injected exclusively via environment variables (`.env` is gitignored; `.env.example` documents required keys).
-- **Read-Only SQL Enforcement**: Dynamic SQL execution parses every query into a `sqlglot` AST and rejects any non-`SELECT` / multi-statement / write / DDL / PRAGMA / attach expressions before touching the database.
+```mermaid
+flowchart LR
+    subgraph UP["Upstream: Call Intake & Verified Initial Report"]
+        A["Call Transcript / Audio<br/>(task_input.json / optional ASR)"] --> B["intake/<br/>Speaker-Role Guard + Proposal Compiler"]
+        KB[("knowledge/<br/>SCENE / ALIAS / WRITING / CASE / SOP")] --> B
+        B --> C["admission/<br/>Char-Slice Check + 7-Op DAG"]
+        C --> DB[("storage/<br/>Unified SQLite Hub<br/>keyed by incident_id")]
+        DB --> D["reporting/<br/>Numeric & District Verifier<br/>T001 / T005 + Pending Checks"]
+        D --> DB
+    end
+
+    subgraph DOWN["Downstream: Multi-Source Command Q&A"]
+        Q["Commander Query<br/>(+ optional incident_id)"] --> R["command/router<br/>YAML -> Bigram -> Hybrid KB"]
+        KB --> R
+        R --> S["command/skill & sql_catalog<br/>Section Slicer + sqlId Templates"]
+        S --> AG["command/agent<br/>ReAct Loop + MessageTrimHook"]
+        AG --> T1["Upstream Read Tools<br/>(3-col view, quotes, pending checks, report)"]
+        AG --> T2["AST-Guarded SQL + Group Chat<br/>(sqlId / sqlglot SELECT-only)"]
+        DB <--> T1
+        DB <--> T2
+        AG --> OUT["cli.py / api/<br/>Streaming Thinking + Tables + Charts"]
+    end
+```
+
+### How Upstream Feeds Downstream
+1. When an emergency call is processed, `intake/` + `admission/` assign/bind an `incident_id` and commit append-only events, the projected 3-column view (`current` / `unresolved` / `disputed`), and verbatim turn evidence into `storage/`.
+2. `reporting/` verifies numeric quantifiers and district containment, renders the `T001` or `T005` initial report plus **《重点待核》(Pending Verification)** items, and persists the report snapshot under the same `incident_id`.
+3. When a commander later asks questions about that active `incident_id` (e.g., *"被困人数核实了吗？报警人原话怎么说？周边500米有哪些消火栓和消防站？"*), `command/` reads:
+   - **Upstream evidence & state** from `storage/` (facts, exact quotes, disputed/unresolved items, pending checks, initial report);
+   - **Dispatch & geospatial/resource sandbox tables** via `sqlId` or AST-validated SQL;
+   - **Live incident group-chat messages** linked to the same `incident_id`.
+
+---
+
+## 4. Module Boundaries & Responsibilities (`src/fire_dispatch_agent/`)
+
+| Module | Layer | Core Responsibilities | Key Invariants / Contracts |
+|---|---|---|---|
+| `config.py` | Foundation | Pydantic Settings loader for `.env` (`FDA_MODE`, OpenAI-compatible URL/model/key, paths, optional embedding & ASR flags). | Never hardcode keys; default `FDA_MODE=offline`. |
+| `llm/` | Foundation | Provider-agnostic `httpx` OpenAI-compatible Chat Completions client, structured JSON Schema helper, per-attempt call ledger, and deterministic offline replay mock. | Every LLM call attempt is recorded (latency, status, schema validity); offline replay requires zero network. |
+| `knowledge/` | Foundation | Pure-Python local hybrid retriever (lexical/BM25 + optional OpenAI-compatible embeddings) over sanitized corpora (`SCENE`, `ALIAS`, `WRITING`, `CASE`, `SOP`, `SCHEMA_DICT`). | Deterministic `rule_id` deduplication via `dataset/document/segment/content_hash`. |
+| `intake/` | Upstream | Optional 16kHz WAV prep & ASR/diarization hooks; strict same-cluster speaker-role adjudication (`caller`/`dispatcher`/`unknown`); knowledge-augmented open proposal compiler. | Cross-cluster citations rejected; mixed clusters downgrade to `unknown`; multi-segment runs enforce append-only prefix consistency. |
+| `admission/` | Upstream | `A_v2` JSON Schema validator; 23-slot rule checks; identity hash verification; character-level citation slice verification; 7-op topological DAG execution; replay consistency self-check; 3-column reportable view projector. | `0 <= start < end <= len(text)` and `turn.text[start:end] == quote`; `source_kind == turn.role`; cycles fail hard; post-commit replay must match materialized state. |
+| `reporting/` | Upstream | Post-admission extraction of `initial.*` sections; Arabic + Chinese numeral regex verification; district-in-address containment check; `T001` (general) & `T005` (social/public rescue) Markdown renderer + *Pending Verification* list. | Never emit unverified numbers or out-of-address districts; preserve `null` vs `0` distinction. |
+| `storage/` | Shared Hub | Unified SQLite schema, migrations, and typed repository layer connecting upstream and downstream by `incident_id`: append-only `admission_events` & `admission_batches`, `incident_views`, `incident_reports`, synthetic command tables (`incidents`, `dispatched_units`, `fire_stations`, `hydrants`, `key_units`, `fire_stats`), and `group_messages`. | Event table is strictly append-only (no `UPDATE`/`DELETE` on historical events); synthetic seed is idempotent and deterministic. |
+| `command/` | Downstream | 3-tier deterministic router (YAML `strong`/`normal`/`exclude`/`minScore` → character bigram matcher `>= 0.45` → local hybrid KB); `SKILL.md` `## ` section slicer; `sqlId` parameterized template catalog; `sqlglot` AST read-only SQL guard; ReAct loop; upstream evidence/report read tool; auto group-chat fusion; structured chart emitter; `MessageTrimHook`. | Prefer `sqlId` templates over free-hand SQL; reject any non-`SELECT`/multi-statement/DDL/DML/PRAGMA/ATTACH query via `sqlglot` AST; cap context bloat via `MessageTrimHook`. |
+| `api/` & `cli.py` | Interfaces | `cli.py` (`fda replay`, `fda intake`, `fda chat`, `fda serve`) and FastAPI SSE server (`/api/intake`, `/api/incidents/{id}`, `/api/chat/stream`, `/api/conversations`) emitting thinking, text, structured tables, and charts. | Both CLI and API share identical service orchestration and run in `offline` or `live` mode. |
+
+---
+
+## 5. Core Domain Guardrails
+
+### 5.1 23 Emergency Slots & Anti-Hallucination Red Lines (`configs/field_definitions.csv`)
+- **Event & Location**: `event_type` (never infer confirmed fire from smoke alone), `incident_address` (never substitute `caller_location`), `caller_location`, `reference_location`, `observed_phenomenon` (preserve smoke/fire/odor distinction).
+- **Building & Floor**: `building_total_floors` (never copy `incident_floor`), `incident_floor` (negative values allowed for basements; never guess), `person_floor`, `building_structure` (never infer from place name).
+- **Persons & Casualties (Strictest Red Lines)**: `trapped_status` (preserve source polarity, no double negation), `trapped_count` (`null != 0`, never average ranges), `inside_count` (distinct from trapped), `evacuated_count` (distinct from rescued), `rescued_count`, `civilian_injured_count`, `civilian_dead_count`, `team_injured_count`, `team_dead_count` (never mix civilian and firefighter counts; never write `0` without source), `injury_description`, `evacuation_status` (never treat an instruction as a completed action).
+- **Hazards & Cause**: `hazard_material` (no guessing from venue type), `access_condition` (distinguish current state vs advice), `fire_cause` (never fabricate from common sense).
+
+### 5.2 Admission Engine Operations (7-Op DAG)
+Supported operations executed in `depends_on` topological order (cycles rejected immediately):
+- `ADD`
+- `CORRECT`
+- `CONFIRM`
+- `RETRACT`
+- `UPDATE_EVENT_STATE`
+- `LINK_CONFLICT`
+- `NO_OP`
+
+### 5.3 Read-Only SQL Enforcement (`command/sql_guard.py`)
+Every dynamic SQL statement is parsed with `sqlglot` (SQLite dialect) before execution:
+- Exactly **one** statement permitted (no `;`-chained multi-statements).
+- Top-level expression must be read-only (`SELECT` or `WITH ... SELECT`).
+- Walk full AST to reject any write/DDL/admin/file-access node (`INSERT`, `UPDATE`, `DELETE`, `REPLACE`, `DROP`, `ALTER`, `CREATE`, `ATTACH`, `DETACH`, `PRAGMA`, `VACUUM`, `TRANSACTION`).
+- Enforce row limit cap and read-only SQLite connection mode (`mode=ro` URI) as defense in depth.
+
+---
+
+## 6. Data, Privacy & Security Boundaries
+
+- **Zero Real Incident Data**: All transcripts, fixtures, SQLite seed rows, `SKILL.md` examples, and knowledge base documents must be 100% synthetic or public-standard abstractions. Never include real emergency recordings, real case IDs, real addresses/phone numbers, or private intranet table dumps.
+- **Zero Secrets in Repository**: Credentials are supplied strictly via environment variables (`.env` is gitignored; `.env.example` documents keys only).
+- **No Heavy Binaries in Git**: Local ASR/diarization `.onnx` models, runtime SQLite outputs (`runs/`), and temporary logs stay out of version control.
