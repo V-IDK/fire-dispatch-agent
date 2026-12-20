@@ -1,0 +1,93 @@
+id: fire-trend-analysis
+name: 火灾高发研判分析（近三年）
+enabled: true
+priority: critical
+database: sandbox
+resultType: aggregate
+executionMode: question
+guideSkill: command-guide
+
+description: 结合近三年历史火灾统计数据研判全市火灾高发区域分布与高发时段分布（按起数降序并计算占比），支持结构化柱状图与折线图输出。
+
+match:
+  minScore: 40
+  strong:
+    - 研判
+    - 火灾高发
+    - 高发区域
+    - 高发时段
+    - 近三年
+    - 三年历史
+    - 三年火灾
+  normal:
+    - 火灾
+    - 警情
+    - 统计
+    - 占比
+    - 百分比
+    - 区域
+    - 时段
+    - 分布
+    - 高发
+  exclude:
+    - 这起警情
+    - 当前警情
+    - 报警人
+    - 被困
+    - 出动
+    - 到场
+    - 指挥员
+    - 在位
+    - 在位不足
+    - 重点单位
+    - 增长最快
+
+rules:
+  - 优先直接使用已固化 sqlId：高发区域使用 fire-region，高发时段使用 fire-hour。
+  - 严禁修改火灾口径（category_code = '10000'），统计聚合查询不加截断 LIMIT。
+  - 拿到结果后调用 submitCharts 输出高发区域柱状图与高发时段折线图。
+
+answerGuide:
+  - 先给出近三年火灾总起数，再列出排名前 3~5 的高发区域（名称、起数、占比）和排名前 3 的高发时段。
+  - 控制在 250 字以内，严禁输出 Markdown 表格或暴露 SQL/表名。
+
+sqls:
+  - id: fire-region
+    purpose: 近三年火灾高发区域分布（按行政区聚合起数及全市占比）
+    sql: |
+      SELECT
+          district AS 区域名称,
+          SUM(incident_count) AS 火灾起数,
+          ROUND(
+              SUM(incident_count) * 100.0 / NULLIF(
+                  (SELECT SUM(incident_count) FROM fire_stats WHERE category_code = '10000' AND year >= 2024),
+                  0
+              ),
+              2
+          ) AS 占比百分比,
+          ROUND(SUM(direct_loss_wanyuan), 2) AS 直接损失万元
+      FROM fire_stats
+      WHERE category_code = '10000'
+        AND year >= 2024
+      GROUP BY district
+      ORDER BY 火灾起数 DESC, district ASC
+
+  - id: fire-hour
+    purpose: 近三年火灾高发时段分布（按报警小时聚合起数及占比）
+    sql: |
+      SELECT
+          printf('%02d:00-%02d:00', hour_of_day, (hour_of_day + 1) % 24) AS 时段,
+          hour_of_day AS 小时,
+          SUM(incident_count) AS 火灾起数,
+          ROUND(
+              SUM(incident_count) * 100.0 / NULLIF(
+                  (SELECT SUM(incident_count) FROM fire_stats WHERE category_code = '10000' AND year >= 2024),
+                  0
+              ),
+              2
+          ) AS 占比百分比
+      FROM fire_stats
+      WHERE category_code = '10000'
+        AND year >= 2024
+      GROUP BY hour_of_day
+      ORDER BY 火灾起数 DESC, hour_of_day ASC
