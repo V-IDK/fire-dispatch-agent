@@ -1,0 +1,119 @@
+"""Typed runtime configuration loaded from environment variables and `.env`."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+from typing import Literal
+
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def detect_project_root() -> Path:
+    """Resolve the repository root containing `configs/` and `schemas/`."""
+    candidate = Path(__file__).resolve().parents[2]
+    if (candidate / "pyproject.toml").is_file() or (candidate / "configs").is_dir():
+        return candidate
+    return Path.cwd().resolve()
+
+
+class Settings(BaseSettings):
+    """Unified settings for Fire Dispatch Agent (offline & live modes)."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="FDA_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    mode: Literal["offline", "live"] = Field(
+        default="offline",
+        description="Runtime mode: 'offline' replay or 'live' OpenAI-compatible API.",
+    )
+
+    # OpenAI-compatible Chat Completions settings
+    llm_base_url: str = Field(default="https://api.openai.com/v1")
+    llm_api_key: str = Field(default="")
+    llm_model: str = Field(default="gpt-4o-mini")
+    llm_temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+    llm_timeout_seconds: float = Field(default=60.0, gt=0.0)
+    llm_max_tokens: int = Field(default=4096, ge=1)
+
+    # Optional OpenAI-compatible Embeddings settings (omitted -> local BM25/lexical hybrid)
+    embedding_base_url: str = Field(default="")
+    embedding_api_key: str = Field(default="")
+    embedding_model: str = Field(default="")
+
+    # Workspace & artifact paths
+    project_root: Path = Field(default_factory=detect_project_root)
+    data_dir: Path = Field(default=Path("./data"))
+    configs_dir: Path = Field(default=Path("./configs"))
+    schemas_dir: Path = Field(default=Path("./schemas"))
+    runs_dir: Path = Field(default=Path("./runs"))
+    sandbox_db: Path = Field(default=Path("./runs/sandbox.sqlite3"))
+
+    # Optional ASR settings
+    asr_backend: Literal["none", "faster-whisper"] = Field(default="none")
+    whisper_model: str = Field(default="small")
+
+    # Downstream command agent guardrails
+    max_sql_rows: int = Field(default=500, ge=1, le=10000)
+    agent_max_steps: int = Field(default=10, ge=1, le=50)
+    demo_max_steps: int = Field(default=6, ge=1, le=20)
+    memory_max_turns: int = Field(default=5, ge=1, le=50)
+    router_min_similarity: float = Field(default=0.45, ge=0.0, le=1.0)
+    group_chat_max_messages: int = Field(default=200, ge=1, le=1000)
+
+    @field_validator("llm_base_url", "embedding_base_url", mode="before")
+    @classmethod
+    def _strip_trailing_slash(cls, value: str | None) -> str:
+        if value is None:
+            return ""
+        return str(value).strip().rstrip("/")
+
+    def resolve_path(self, path: Path) -> Path:
+        """Resolve a possibly relative path against `project_root`."""
+        if path.is_absolute():
+            return path
+        return (self.project_root / path).resolve()
+
+    @property
+    def resolved_data_dir(self) -> Path:
+        return self.resolve_path(self.data_dir)
+
+    @property
+    def resolved_configs_dir(self) -> Path:
+        return self.resolve_path(self.configs_dir)
+
+    @property
+    def resolved_schemas_dir(self) -> Path:
+        return self.resolve_path(self.schemas_dir)
+
+    @property
+    def resolved_runs_dir(self) -> Path:
+        return self.resolve_path(self.runs_dir)
+
+    @property
+    def resolved_sandbox_db(self) -> Path:
+        return self.resolve_path(self.sandbox_db)
+
+    @property
+    def is_offline(self) -> bool:
+        return self.mode == "offline"
+
+    @property
+    def embeddings_enabled(self) -> bool:
+        return not self.is_offline and bool(self.embedding_base_url) and bool(self.embedding_model)
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return cached default settings instance."""
+    return Settings()
+
+
+def clear_settings_cache() -> None:
+    """Clear the cached settings (useful in tests after mutating env vars)."""
+    get_settings.cache_clear()
