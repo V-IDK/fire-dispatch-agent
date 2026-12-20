@@ -1,0 +1,55 @@
+{
+  "schema_version": "A_v2_candidate.1",
+  "object_type": "task_input",
+  "initial_report_profile": "initial_fields.1",
+  "case": {
+    "incident_id": "INC_SYN_2026_0002",
+    "call_id": "CALL_SYN_2026_0002",
+    "text_version": "text_v1_b44a193e2796ed57",
+    "content_hash": "b44a193e2796ed574abd56ebf7aa5bd7dfff8e71799f50970a9666c990c51741",
+    "cutoff_id": "end",
+    "cutoff_turn": 4
+  },
+  "turns": [
+    {
+      "turn_id": "W1",
+      "turn_index": 1,
+      "source_segment_index": 1,
+      "speaker_id": "SPEAKER_00",
+      "role": "dispatcher",
+      "text": "119指挥中心，请问什么情况？",
+      "start_time": 0.0,
+      "end_time": 2.5
+    },
+    {
+      "turn_id": "W2",
+      "turn_index": 2,
+      "source_segment_index": 2,
+      "speaker_id": "SPEAKER_01",
+      "role": "caller",
+      "text": "明湖市滨江区江湾大道120号星河湾地下车库积水内涝，水位涨得很快。",
+      "start_time": 2.8,
+      "end_time": 8.9
+    },
+    {
+      "turn_id": "W3",
+      "turn_index": 3,
+      "source_segment_index": 3,
+      "speaker_id": "SPEAKER_01",
+      "role": "caller",
+      "text": "下面有车熄火，不清楚有没有人被困。",
+      "start_time": 9.2,
+      "end_time": 12.6
+    },
+    {
+      "turn_id": "W4",
+      "turn_index": 4,
+      "source_segment_index": 4,
+      "speaker_id": "SPEAKER_00",
+      "role": "dispatcher",
+      "text": "已调派滨江消防救援站1车6人携带排水泵前往处置，请保持电话畅通。",
+      "start_time": 13.0,
+      "end_time": 18.2
+    }
+  ]
+}

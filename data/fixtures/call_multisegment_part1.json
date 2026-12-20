@@ -1,0 +1,35 @@
+{
+  "schema_version": "A_v2_candidate.1",
+  "object_type": "task_input",
+  "initial_report_profile": "initial_fields.1",
+  "case": {
+    "incident_id": "INC_SYN_2026_0003",
+    "call_id": "CALL_SYN_2026_0003",
+    "text_version": "text_v1_a61f0e22b4387ca7",
+    "content_hash": "a61f0e22b4387ca7965b8f901482eb0df59a6a0aafd2250367de7d551ecfb37e",
+    "cutoff_id": "turn_2",
+    "cutoff_turn": 2
+  },
+  "turns": [
+    {
+      "turn_id": "M1",
+      "turn_index": 1,
+      "source_segment_index": 1,
+      "speaker_id": "SPK_D",
+      "role": "dispatcher",
+      "text": "您好，119，请问什么警情？",
+      "start_time": 0.0,
+      "end_time": 2.0
+    },
+    {
+      "turn_id": "M2",
+      "turn_index": 2,
+      "source_segment_index": 2,
+      "speaker_id": "SPK_C",
+      "role": "caller",
+      "text": "明湖市高新区科创一路18号智汇科技园3楼配电房冒烟。",
+      "start_time": 2.2,
+      "end_time": 7.5
+    }
+  ]
+}
