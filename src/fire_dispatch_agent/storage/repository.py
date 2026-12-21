@@ -443,27 +443,31 @@ class StorageRepository:
             item: dict[str, Any] = dict(row)
             msg_type = str(row["message_type"] or "").lower()
             raw_content = str(row["content"] or "")
-            expected_media = msg_type in media_types or '"fid"' in raw_content
+            expected_media = msg_type in media_types or '"media_id"' in raw_content
             if expected_media:
                 try:
                     parsed = json.loads(raw_content)
-                    fid = parsed.get("fid") if isinstance(parsed, dict) else None
-                    if not isinstance(fid, str) or not fid.strip() or fid in {".", ".."}:
+                    media_id = parsed.get("media_id") if isinstance(parsed, dict) else None
+                    if (
+                        not isinstance(media_id, str)
+                        or not media_id.strip()
+                        or media_id in {".", ".."}
+                    ):
                         parse_failures += 1
                     else:
                         media_entry: dict[str, Any] = {
                             "type": row["message_type"] or "file",
-                            "fid": fid,
-                            "url": f"/media/{fid}",
+                            "media_id": media_id,
+                            "url": f"/media/{media_id}",
                         }
                         if isinstance(parsed.get("filename"), str):
                             media_entry["filename"] = parsed["filename"]
-                        file_prop = parsed.get("filePropDto")
-                        if isinstance(file_prop, dict):
-                            if isinstance(file_prop.get("second"), int):
-                                media_entry["durationSeconds"] = file_prop["second"]
-                            if isinstance(file_prop.get("size"), int):
-                                media_entry["sizeBytes"] = file_prop["size"]
+                        duration = parsed.get("duration_seconds")
+                        if isinstance(duration, int) and not isinstance(duration, bool):
+                            media_entry["durationSeconds"] = duration
+                        size_bytes = parsed.get("size_bytes")
+                        if isinstance(size_bytes, int) and not isinstance(size_bytes, bool):
+                            media_entry["sizeBytes"] = size_bytes
                         item["media"] = [media_entry]
                         media_count += 1
                 except ValueError:

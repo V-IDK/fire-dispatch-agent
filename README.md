@@ -119,7 +119,7 @@ Most open-source emergency/911 AI prototypes stop at *"Whisper transcript → si
    - **Multi-source fusion & streaming visualization**: Fuses upstream verified intake state, structured incident/resource SQL tables, live unretracted command group-chat context, and structured `bar`/`line`/`pie` chart payloads over SSE.
 
 3. **Zero-Dify & Out-of-the-Box Sandbox（彻底去 Dify 化，开箱即跑）**
-   - Works with **any OpenAI-compatible API** **and** ships with a deterministic **Offline Replay Mode** + synthetic SQLite sandbox—no Docker, Dify, Java/Spring, MySQL, MongoDB, or private intranet required.
+   - Works with **any OpenAI-compatible API** **and** ships with a deterministic **Offline Replay Mode** + synthetic SQLite sandbox—no Docker, Dify, MySQL, MongoDB, or private intranet required.
 
 ---
 
@@ -181,8 +181,7 @@ fire-dispatch-agent/
 │   ├── ARCHITECTURE.md      # Unified 4-layer / 9-module architecture & guardrails
 │   └── roadmap.md           # Phased implementation checklist & live progress tracker
 ├── schemas/
-│   ├── A_v2/                # Strict JSON Schema contracts for intake, admission & reporting
-│   └── admission/           # Extraction proposal v1 contract schema
+│   └── A_v2/                # Shared JSON Schema bundle (`bundle.schema.json`) for intake, admission & reporting
 ├── src/fire_dispatch_agent/
 │   ├── config.py            # Typed .env settings (offline / live, retries, caching & tracing)
 │   ├── llm/                 # OpenAI gateway (pooling, retries, JSON fallback, SSE stream), ledger & mock

@@ -191,7 +191,7 @@ INSERT OR IGNORE INTO group_messages (
 ),
 (
     'GMSG_003', 'INC_SYN_2026_0001', 'GRP_SYN_0001', 'U_002', '陈锐', '内攻搜救班长',
-    'image', '{"fid":"3,syn01img001","filename":"5楼电缆井热成像测温.jpg","uploadtime":"2026-12-20 14:18:00","filePropDto":{"size":245120}}',
+    'image', '{"media_id":"MED_SYN_0001","filename":"5楼电缆井热成像测温.jpg","uploaded_at":"2026-12-20 14:18:00","size_bytes":245120}',
     1748736480000, 0
 ),
 (

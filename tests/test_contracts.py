@@ -213,3 +213,13 @@ def test_state_hash_tampering_detected() -> None:
     tampered["state_hash"] = "0" * 64
     errors = validate_document(tampered, context={"task_input": task})
     assert any(e["code"] == "state_hash" for e in errors)
+
+
+def test_all_contract_kinds_compile_from_shared_bundle() -> None:
+    from fire_dispatch_agent.admission.contracts import DEFAULT_ROOT, KINDS, _compiled_schema
+
+    bundle_raw = (DEFAULT_ROOT / "schemas" / "A_v2" / "bundle.schema.json").read_bytes()
+    for kind in sorted(KINDS):
+        validator = _compiled_schema(bundle_raw, kind)
+        assert validator.schema["$ref"] == f"#/$defs/{kind}"
+

@@ -1,7 +1,6 @@
 """Knowledge-augmented open proposal compiler (`extract_rows.1` -> `extraction_proposal.1/.2`).
 
-Ported cleanly from the authoritative open-proposal protocol (`open_proposal.py` +
-`extraction/prepare.py` + `extraction/compile.py`) with zero Dify dependency:
+Pure-Python open-proposal compilation pipeline:
 - Validates `task_input` & `knowledge_json` boundaries
 - Quarantines operations targeting non-factual observations instead of fabricating facts
 - Expands `extract_rows.1` -> `extract_flat.1` -> `extract_actions.3` -> `extraction_proposal.1`

@@ -1,6 +1,6 @@
 """Strict same-cluster speaker-role adjudication (`caller` / `dispatcher` / `unknown`).
 
-Ported cleanly without Dify dependencies. Enforces:
+Enforces:
 - Cross-cluster and unassigned-turn citations are rejected
 - Mixed caller + dispatcher evidence within one acoustic cluster downgrades to `unknown`
 - Already-assigned non-`unknown` roles are never overwritten

@@ -1,7 +1,7 @@
 """Parameterized `sqlId` template catalog extracted from `SKILL.md` SQL blocks.
 
-Ported cleanly from `GuideSqlCatalog.java` with an upgrade to true parameterized
-SQLite binding (`?`) instead of raw string interpolation.
+Extracts curated SQL blocks with parameterized SQLite binding (`?`) instead of
+raw string interpolation.
 """
 
 from __future__ import annotations

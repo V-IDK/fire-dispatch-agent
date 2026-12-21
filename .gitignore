@@ -4,14 +4,11 @@
 .env
 .env.*
 !.env.example
-*.dpapi.json
-*dify_key*.json
+*api_key*.json
 *secret*.json
 *credentials*.json
 *.pem
 *.key
-application-local.yml
-application-local.yaml
 
 # =========================
 # Audio, Media & Model Weights
@@ -32,9 +29,6 @@ application-local.yaml
 *.safetensors
 *.gguf
 models/
-resources/speaker_diarization/
-data/call_recording/
-data/reviewed_calls/
 
 # =========================
 # Runtime Outputs & Databases

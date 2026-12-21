@@ -1,8 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:fire119:A_v2_candidate.1:plan",
-  "title": "plan",
-  "$ref": "#/$defs/plan",
+  "$id": "urn:fire119:A_v2_candidate.1:bundle",
+  "title": "A_v2_candidate.1",
   "$defs": {
     "case": {
       "type": "object",

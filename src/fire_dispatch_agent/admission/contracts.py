@@ -1,7 +1,7 @@
 """A_v2 contract validator: strict JSON Schema, provenance, cutoff, and reference checks.
 
-Ported and typed from the authoritative A_v2 validation boundary. Validation never
-extracts facts, executes state updates, or invents missing references.
+Implements the A_v2 validation boundary. Validation never extracts facts,
+executes state updates, or invents missing references.
 """
 
 from __future__ import annotations
@@ -58,9 +58,11 @@ __all_reexports__ = (
 
 
 @lru_cache(maxsize=64)
-def _compiled_schema(raw: bytes) -> Any:
-    """Compile and cache schema by exact file bytes; allow embedded `#/` refs only."""
+def _load_embedded_schema(raw: bytes) -> dict[str, Any]:
+    """Parse schema bytes and verify only embedded `#/` references exist."""
     schema = json.loads(raw)
+    if not isinstance(schema, dict):
+        raise ValueError("Schema root must be a JSON object")
     stack: list[Any] = [schema]
     while stack:
         item = stack.pop()
@@ -72,6 +74,25 @@ def _compiled_schema(raw: bytes) -> Any:
             stack.extend(item.values())
         elif isinstance(item, list):
             stack.extend(item)
+    return schema
+
+
+@lru_cache(maxsize=64)
+def _compiled_schema(raw: bytes, kind: str | None = None) -> Any:
+    """Compile and cache schema by exact file bytes (and optional bundle `$defs` kind)."""
+    base = _load_embedded_schema(raw)
+    if kind is not None and "$ref" not in base:
+        defs = base.get("$defs")
+        if not isinstance(defs, dict) or kind not in defs:
+            raise ValueError(f"Schema bundle missing $defs entry for {kind!r}")
+        schema = {
+            **base,
+            "$id": f"urn:fire119:{VERSION}:{kind}",
+            "title": kind,
+            "$ref": f"#/$defs/{kind}",
+        }
+    else:
+        schema = base
     Draft202012Validator.check_schema(schema)
     return StrictValidator(schema)
 
@@ -195,8 +216,12 @@ class _Validation:
             return False
         if kind not in self.schemas:
             try:
-                schema_path = self.root / "schemas" / "A_v2" / f"{kind}.schema.json"
-                self.schemas[kind] = _compiled_schema(schema_path.read_bytes())
+                bundle_path = self.root / "schemas" / "A_v2" / "bundle.schema.json"
+                if bundle_path.is_file():
+                    self.schemas[kind] = _compiled_schema(bundle_path.read_bytes(), kind)
+                else:
+                    schema_path = self.root / "schemas" / "A_v2" / f"{kind}.schema.json"
+                    self.schemas[kind] = _compiled_schema(schema_path.read_bytes())
             except (OSError, ValueError, SchemaError) as exc:
                 self.add(
                     "schema_unavailable",

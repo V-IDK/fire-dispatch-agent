@@ -1,6 +1,6 @@
 """Multi-turn conversation memory trimming (`MessageTrimHook`).
 
-Ported cleanly from `MessageTrimHook.java`:
+Deterministic pre-model message trimming rules:
 1. Keep only the most recent `max_turns` user turns (sliced at `role == 'user'` boundaries)
 2. Deduplicate repeated `system` / instruction messages, keeping only the latest instruction
 3. Strip leading orphan `role == 'tool'` messages so assistant(tool_calls)/tool pairing stays valid

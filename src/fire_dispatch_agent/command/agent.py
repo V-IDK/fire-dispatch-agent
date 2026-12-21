@@ -51,7 +51,7 @@ _GROUP_PREFETCH_KEYWORDS = (
 
 
 def should_prefetch_group_messages(query: str) -> bool:
-    """Ported from `ChatController.shouldPrefetchGroupMessages`: prefetch only for field queries."""
+    """Return True when the query asks about live incident/field status worth prefetching."""
     if not query or not query.strip():
         return False
     q = query.lower()

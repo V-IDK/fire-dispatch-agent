@@ -8,7 +8,7 @@
 ## 1. Design Goals & Principles
 
 1. **Single Unified Pure-Python Runtime (`>=3.11`)**: Unify the upstream emergency call intake/admission/reporting pipeline and the downstream command Q&A ReAct agent into one cohesive Python codebase.
-2. **Zero External Platform Lock-In**: Eliminate hard dependencies on Dify, Docker, intranet MySQL/MongoDB/SeaweedFS, and vendor-specific cloud LLM/ASR SDKs. Any OpenAI-compatible Chat Completions endpoint works in `live` mode.
+2. **Zero External Platform Lock-In**: Eliminate hard dependencies on external workflow platforms, Docker, intranet database/object-storage services, and vendor-specific cloud LLM/ASR SDKs. Any OpenAI-compatible Chat Completions endpoint works in `live` mode.
 3. **Deterministic Guardrails Around Non-Deterministic LLMs**:
    - **Evidence grounding**: Every extracted incident claim must map to exact character offsets (`0 <= start < end <= len(text)` and `turn.text[start:end] == quote`) and match the turn's adjudicated speaker role.
    - **Event-sourced state machine**: State changes pass through a 7-operation topological DAG backed by an append-only SQLite event log with post-commit replay verification.

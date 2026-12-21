@@ -1,6 +1,6 @@
 """3-tier deterministic command router: YAML scoring -> bigram matcher -> local hybrid KB.
 
-Ported cleanly from `ScenarioDefinition`, `ScenarioRegistry`, and `GuideQuestionMatcher`:
+Combines `ScenarioDefinition`, `ScenarioRegistry`, and `GuideQuestionMatcher`:
 - Tier 1: YAML scenario scoring (`strong=+30`, `normal=+10`, hard `exclude`, `critical=+1000`
   or `high=+100` priority bonus only when `strong_hits > 0`, threshold `minScore` default 40)
 - Tier 2: Character-bigram Dice similarity (`>= 0.45`) against `SKILL.md` `### 问...` headings

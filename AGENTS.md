@@ -23,9 +23,9 @@ Before planning or editing code in any session, read:
 
 ## 3. Non-Negotiable Security, Privacy & Open-Source Red Lines
 
-- **Zero real incident data**: Never commit or copy real 119/911 audio, real transcripts, real incident IDs (`jqxxId`), real addresses/phone numbers, real fire station records, or intranet database dumps. All fixtures, seeds, and knowledge docs must be 100% synthetic or public-standard abstractions.
-- **Zero hardcoded secrets or intranet endpoints**: Never commit API keys, passwords, DPAPI key files, `.env`, or private IP addresses. All runtime credentials enter strictly through environment variables documented in `.env.example`.
-- **Zero platform lock-in**: Do not reintroduce hard dependencies on Dify, Docker, Java/Spring, intranet MySQL/MongoDB/SeaweedFS, or vendor-locked cloud SDKs.
+- **Zero real incident data**: Never commit or copy real 119/911 audio, real transcripts, real incident IDs, real addresses/phone numbers, real fire station records, or intranet database dumps. All fixtures, seeds, and knowledge docs must be 100% synthetic or public-standard abstractions.
+- **Zero hardcoded secrets or intranet endpoints**: Never commit API keys, passwords, local key files, `.env`, or private IP addresses. All runtime credentials enter strictly through environment variables documented in `.env.example`.
+- **Zero platform lock-in**: Do not reintroduce hard dependencies on external workflow platforms, Docker, intranet database/object-storage services, or vendor-locked cloud SDKs.
 - **No large binary artifacts**: Do not commit `.onnx` models, `.wav`/audio blobs, or generated SQLite databases under `runs/`.
 
 ---
