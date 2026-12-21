@@ -22,10 +22,10 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
 import httpx
-from jsonschema import Draft202012Validator, ValidationError
+from jsonschema import ValidationError
 
-from fire_dispatch_agent.admission.contracts import strict_json_loads
 from fire_dispatch_agent.config import Settings
+from fire_dispatch_agent.json_utils import StrictValidator, strict_json_loads
 from fire_dispatch_agent.llm.ledger import CallLedger
 from fire_dispatch_agent.observability import get_tracer
 
@@ -33,6 +33,32 @@ _RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
 _SCHEMA_FALLBACK_STATUS_CODES = frozenset({400, 422})
 _RETRYABLE_EXCEPTIONS = (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)
 _FENCED_JSON_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
+_SCHEMA_HINT_MARKER = "[FDA_JSON_SCHEMA_HINT]"
+_JSON_OBJECT_HINT_MARKER = "[FDA_JSON_OBJECT_HINT]"
+_OPENAI_STRICT_DISALLOWED_KEYS = frozenset(
+    {
+        "minLength",
+        "maxLength",
+        "pattern",
+        "minItems",
+        "maxItems",
+        "uniqueItems",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "multipleOf",
+        "format",
+        "const",
+        "oneOf",
+        "not",
+        "patternProperties",
+        "propertyNames",
+        "contains",
+        "minProperties",
+        "maxProperties",
+    }
+)
 
 
 @dataclass
@@ -116,6 +142,17 @@ class LLMClient(Protocol):
         metadata: dict[str, Any] | None = None,
     ) -> LLMResponse: ...
 
+    async def acomplete_json(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        stage: str,
+        json_schema: dict[str, Any] | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> Any: ...
+
     def astream_complete(
         self,
         messages: list[dict[str, Any]],
@@ -128,6 +165,8 @@ class LLMClient(Protocol):
     ) -> AsyncIterator[StreamChunk]: ...
 
     def embed(self, texts: list[str]) -> list[list[float]] | None: ...
+
+    async def aembed(self, texts: list[str]) -> list[list[float]] | None: ...
 
 
 def _extract_json_block(text: str) -> str:
@@ -197,38 +236,140 @@ def _parse_usage(raw_usage: dict[str, Any] | None) -> dict[str, int]:
     }
 
 
+def _parse_tool_call_args(raw_args: Any) -> dict[str, Any]:
+    """Safely parse provider tool-call arguments into a dict without crashing the ReAct loop."""
+    if raw_args is None:
+        return {}
+    if isinstance(raw_args, dict):
+        return dict(raw_args)
+    if isinstance(raw_args, str):
+        text = raw_args.strip()
+        if not text:
+            return {}
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError as exc:
+            extracted = _extract_json_block(text)
+            if extracted and extracted != text:
+                try:
+                    parsed = json.loads(extracted)
+                except json.JSONDecodeError:
+                    return {"_raw_arguments": raw_args, "_parse_error": str(exc)}
+            else:
+                return {"_raw_arguments": raw_args, "_parse_error": str(exc)}
+        return parsed if isinstance(parsed, dict) else {"value": parsed}
+    return {"value": raw_args}
+
+
 def _parse_tool_calls(raw_calls: list[dict[str, Any]] | None) -> list[ToolCallRequest]:
     tool_calls: list[ToolCallRequest] = []
     for tc in raw_calls or []:
+        if not isinstance(tc, dict):
+            continue
         fn = tc.get("function") or {}
-        raw_args = fn.get("arguments") or "{}"
-        parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+        if not isinstance(fn, dict):
+            fn = {}
         tool_calls.append(
             ToolCallRequest(
                 id=str(tc.get("id") or f"call_{uuid.uuid4().hex[:8]}"),
                 name=str(fn.get("name") or ""),
-                arguments=parsed_args,
+                arguments=_parse_tool_call_args(fn.get("arguments")),
             )
         )
     return tool_calls
 
 
+def _is_openai_strict_schema_compatible(schema: Any) -> bool:
+    """Return True only when `schema` stays within OpenAI strict `json_schema` subset."""
+    if not isinstance(schema, dict):
+        return False
+    stack: list[Any] = [schema]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            if any(k in node for k in _OPENAI_STRICT_DISALLOWED_KEYS):
+                return False
+            if node.get("type") == "object":
+                props = node.get("properties")
+                if not isinstance(props, dict) or node.get("additionalProperties") is not False:
+                    return False
+                required = node.get("required")
+                if not isinstance(required, list) or set(required) != set(props):
+                    return False
+            for val in node.values():
+                if isinstance(val, (dict, list)):
+                    stack.append(val)
+        elif isinstance(node, list):
+            for item in node:
+                if isinstance(item, (dict, list)):
+                    stack.append(item)
+    return True
+
+
+def _is_schema_specific_400(exc: httpx.HTTPStatusError) -> bool:
+    """Distinguish schema-keyword rejection from provider-wide response_format lack of support."""
+    body = ""
+    try:
+        body = (exc.response.text or "").lower()
+    except Exception:
+        return False
+    if "not supported" in body or "unsupported" in body:
+        if "response_format" in body or "json_schema" in body or "json_object" in body:
+            return False
+    return any(
+        tok in body
+        for tok in (
+            "invalid schema",
+            "invalid_json_schema",
+            "strict",
+            "additionalproperties",
+            "must contain the word 'json'",
+        )
+    )
+
+
+def _merge_leading_system_hint(
+    messages: list[dict[str, Any]],
+    *,
+    marker: str,
+    hint: str,
+) -> list[dict[str, Any]]:
+    """Inject a hint into the leading system message (never appending trailing system turns)."""
+    copied = [dict(m) for m in messages]
+    if copied and copied[0].get("role") == "system":
+        existing = str(copied[0].get("content") or "")
+        if marker in existing:
+            return copied
+        copied[0]["content"] = f"{existing}\n\n{marker}\n{hint}".strip()
+        return copied
+    copied.insert(0, {"role": "system", "content": f"{marker}\n{hint}"})
+    return copied
+
+
 def _build_schema_hint_messages(
     messages: list[dict[str, Any]],
     json_schema: dict[str, Any] | None,
+    *,
+    require_json_word: bool = False,
 ) -> list[dict[str, Any]]:
-    """Attach a concise schema constraint reminder when falling back from native json_schema."""
-    copied = [dict(m) for m in messages]
-    if json_schema is None:
-        return copied
-    schema_text = json.dumps(json_schema, ensure_ascii=False, separators=(",", ":"))
-    hint = (
-        "请严格仅输出一个符合以下 JSON Schema 的合法 JSON 对象，"
-        "不要包含任何解释、前后缀文本或多余字段：\n"
-        f"{schema_text}"
-    )
-    copied.append({"role": "system", "content": hint})
-    return copied
+    """Attach a concise schema/JSON reminder into the leading system message only."""
+    if json_schema is not None:
+        schema_text = json.dumps(json_schema, ensure_ascii=False, separators=(",", ":"))
+        hint = (
+            "请严格仅输出一个符合以下 JSON Schema 的合法 JSON 对象，"
+            "不要包含任何解释、前后缀文本或多余字段：\n"
+            f"{schema_text}"
+        )
+        return _merge_leading_system_hint(messages, marker=_SCHEMA_HINT_MARKER, hint=hint)
+    if require_json_word:
+        combined = " ".join(str(m.get("content") or "") for m in messages)
+        if "json" not in combined.lower():
+            return _merge_leading_system_hint(
+                messages,
+                marker=_JSON_OBJECT_HINT_MARKER,
+                hint="请严格仅输出一个合法的 JSON 对象，不要包含任何解释或多余文本。",
+            )
+    return [dict(m) for m in messages]
 
 
 def _format_validation_error(exc: Exception) -> str:
@@ -252,6 +393,11 @@ class _StreamAssembler:
             "total_tokens": 0,
         }
         self.done = False
+        self.saw_finish_reason = False
+
+    @property
+    def is_complete(self) -> bool:
+        return self.done or self.saw_finish_reason
 
     def feed_line(self, raw_line: str) -> list[StreamChunk]:
         line = raw_line.strip()
@@ -268,6 +414,13 @@ class _StreamAssembler:
             frame = json.loads(payload_text)
         except json.JSONDecodeError:
             return []
+        if not isinstance(frame, dict):
+            return []
+
+        if frame.get("error"):
+            err = frame["error"]
+            msg = err.get("message") if isinstance(err, dict) else str(err)
+            raise RuntimeError(f"Provider SSE stream error: {msg}")
 
         if frame.get("model"):
             self.model = str(frame["model"])
@@ -275,9 +428,14 @@ class _StreamAssembler:
             self.usage = _parse_usage(frame["usage"])
 
         choices = frame.get("choices") or []
-        if not choices:
+        if not choices or not isinstance(choices[0], dict):
             return []
-        delta = (choices[0] or {}).get("delta") or {}
+        choice = choices[0]
+        if choice.get("finish_reason") is not None:
+            self.saw_finish_reason = True
+        delta = choice.get("delta") or {}
+        if not isinstance(delta, dict):
+            return []
 
         emitted: list[StreamChunk] = []
         reasoning_delta = delta.get("reasoning_content") or delta.get("reasoning") or ""
@@ -293,15 +451,24 @@ class _StreamAssembler:
             emitted.append(StreamChunk(event_type="content", delta=text))
 
         for tc_delta in delta.get("tool_calls") or []:
-            idx = int(tc_delta.get("index", len(self.tool_buffers)))
+            if not isinstance(tc_delta, dict):
+                continue
+            raw_idx = tc_delta.get("index")
+            if raw_idx is not None:
+                idx = int(raw_idx)
+            elif tc_delta.get("id") or not self.tool_buffers:
+                idx = len(self.tool_buffers)
+            else:
+                idx = max(self.tool_buffers)
             buf = self.tool_buffers.setdefault(idx, {"id": "", "name": "", "arguments": ""})
             if tc_delta.get("id"):
                 buf["id"] = str(tc_delta["id"])
             fn = tc_delta.get("function") or {}
-            if fn.get("name"):
-                buf["name"] += str(fn["name"])
-            if fn.get("arguments"):
-                buf["arguments"] += str(fn["arguments"])
+            if isinstance(fn, dict):
+                if fn.get("name"):
+                    buf["name"] += str(fn["name"])
+                if fn.get("arguments"):
+                    buf["arguments"] += str(fn["arguments"])
 
         return emitted
 
@@ -309,15 +476,11 @@ class _StreamAssembler:
         tool_calls: list[ToolCallRequest] = []
         for idx in sorted(self.tool_buffers):
             buf = self.tool_buffers[idx]
-            raw_args = buf["arguments"].strip() or "{}"
-            parsed_args = json.loads(raw_args)
             tool_calls.append(
                 ToolCallRequest(
                     id=buf["id"] or f"call_{uuid.uuid4().hex[:8]}",
                     name=buf["name"],
-                    arguments=(
-                        parsed_args if isinstance(parsed_args, dict) else {"value": parsed_args}
-                    ),
+                    arguments=_parse_tool_call_args(buf["arguments"]),
                 )
             )
         return LLMResponse(
@@ -347,6 +510,7 @@ class OpenAICompatibleClient:
         self._owns_http = http_client is None
         self._async_http = async_http_client
         self._owns_async_http = async_http_client is None
+        self._async_http_loop: asyncio.AbstractEventLoop | None = None
         self._lock = threading.RLock()
         self._effective_json_mode: str | None = None
         self._supports_stream_options: bool = True
@@ -360,9 +524,13 @@ class OpenAICompatibleClient:
 
     async def aclose(self) -> None:
         """Close the managed asynchronous connection pool (never closes injected clients)."""
-        if self._owns_async_http and self._async_http is not None:
-            await self._async_http.aclose()
-            self._async_http = None
+        with self._lock:
+            client = self._async_http if self._owns_async_http else None
+            if client is not None:
+                self._async_http = None
+                self._async_http_loop = None
+        if client is not None:
+            await client.aclose()
 
     def __enter__(self) -> OpenAICompatibleClient:
         return self
@@ -386,12 +554,29 @@ class OpenAICompatibleClient:
             return self._http
 
     def _get_async_http_client(self) -> httpx.AsyncClient:
-        if self._async_http is None:
-            self._async_http = httpx.AsyncClient(
-                timeout=self.settings.llm_timeout_seconds,
-                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
-            )
-        return self._async_http
+        running_loop: asyncio.AbstractEventLoop | None = None
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
+        with self._lock:
+            if not self._owns_async_http and self._async_http is not None:
+                return self._async_http
+            if self._async_http is not None and running_loop is not None:
+                prev_loop = self._async_http_loop
+                if prev_loop is not None and (
+                    prev_loop is not running_loop or prev_loop.is_closed()
+                ):
+                    self._async_http = None
+                    self._async_http_loop = None
+            if self._async_http is None:
+                self._async_http = httpx.AsyncClient(
+                    timeout=self.settings.llm_timeout_seconds,
+                    limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+                )
+                self._async_http_loop = running_loop
+            return self._async_http
 
     def _headers(self, api_key: str) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -426,7 +611,7 @@ class OpenAICompatibleClient:
                 "type": "json_schema",
                 "json_schema": {
                     "name": f"{stage}_output",
-                    "strict": True,
+                    "strict": _is_openai_strict_schema_compatible(json_schema),
                     "schema": json_schema,
                 },
             }
@@ -444,8 +629,10 @@ class OpenAICompatibleClient:
         *,
         elapsed_ms: float,
     ) -> LLMResponse:
-        choice = (data.get("choices") or [{}])[0]
-        msg = choice.get("message") or {}
+        raw_choices = data.get("choices") or []
+        valid_choices = [c for c in raw_choices if isinstance(c, dict)]
+        choice = valid_choices[0] if valid_choices else {}
+        msg = choice.get("message") if isinstance(choice.get("message"), dict) else {}
         content = msg.get("content") or ""
         reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
         usage = _parse_usage(data.get("usage"))
@@ -651,8 +838,9 @@ class OpenAICompatibleClient:
         max_tokens: int | None = None,
         metadata: dict[str, Any] | None = None,
         record_success: bool = True,
+        request_id: str | None = None,
     ) -> tuple[LLMResponse, str, str]:
-        request_id = f"REQ_{uuid.uuid4().hex[:12]}"
+        effective_req_id = request_id or f"REQ_{uuid.uuid4().hex[:12]}"
         attempt_id = f"ATT_{uuid.uuid4().hex[:12]}"
         payload = self._build_chat_payload(
             messages,
@@ -668,7 +856,7 @@ class OpenAICompatibleClient:
             url=url,
             api_key=self.settings.llm_api_key,
             payload=payload,
-            request_id=request_id,
+            request_id=effective_req_id,
             stage=stage,
             metadata=metadata,
             record_ledger=True,
@@ -676,7 +864,7 @@ class OpenAICompatibleClient:
         result = self._parse_chat_completion(data, elapsed_ms=elapsed)
         if record_success:
             self.ledger.append(
-                request_id=request_id,
+                request_id=effective_req_id,
                 attempt_id=attempt_id,
                 stage=stage,
                 model=result.model,
@@ -686,7 +874,57 @@ class OpenAICompatibleClient:
                 usage=result.usage,
                 metadata=metadata,
             )
-        return result, request_id, attempt_id
+        return result, effective_req_id, attempt_id
+
+    async def _acomplete_raw(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        stage: str = "generic",
+        tools: list[dict[str, Any]] | None = None,
+        json_schema: dict[str, Any] | None = None,
+        json_object: bool = False,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        metadata: dict[str, Any] | None = None,
+        record_success: bool = True,
+        request_id: str | None = None,
+    ) -> tuple[LLMResponse, str, str]:
+        effective_req_id = request_id or f"REQ_{uuid.uuid4().hex[:12]}"
+        attempt_id = f"ATT_{uuid.uuid4().hex[:12]}"
+        payload = self._build_chat_payload(
+            messages,
+            stage=stage,
+            tools=tools,
+            json_schema=json_schema,
+            json_object=json_object,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+        url = f"{self.settings.llm_base_url}/chat/completions"
+        data, elapsed = await self._apost_json_with_retry(
+            url=url,
+            api_key=self.settings.llm_api_key,
+            payload=payload,
+            request_id=effective_req_id,
+            stage=stage,
+            metadata=metadata,
+            record_ledger=True,
+        )
+        result = self._parse_chat_completion(data, elapsed_ms=elapsed)
+        if record_success:
+            self.ledger.append(
+                request_id=effective_req_id,
+                attempt_id=attempt_id,
+                stage=stage,
+                model=result.model,
+                status="success",
+                latency_ms=elapsed,
+                schema_valid=None,
+                usage=result.usage,
+                metadata=metadata,
+            )
+        return result, effective_req_id, attempt_id
 
     def complete(
         self,
@@ -826,17 +1064,25 @@ class OpenAICompatibleClient:
         temperature: float | None,
         max_tokens: int | None,
         metadata: dict[str, Any] | None,
+        request_id: str,
     ) -> tuple[LLMResponse, str, str, dict[str, Any]]:
         modes = self._json_mode_candidates(has_schema=json_schema is not None)
         last_exc: Exception | None = None
+        schema_specific_failure = False
         for idx, mode in enumerate(modes):
             is_fallback = idx > 0 or (json_schema is not None and mode != "json_schema")
             call_messages = (
-                _build_schema_hint_messages(messages, json_schema) if is_fallback else messages
+                _build_schema_hint_messages(
+                    messages,
+                    json_schema if is_fallback else None,
+                    require_json_word=(mode == "json_object"),
+                )
+                if (is_fallback or mode == "json_object")
+                else messages
             )
             call_meta = {**(metadata or {}), "json_mode": mode}
             try:
-                resp, request_id, attempt_id = self._complete_raw(
+                resp, req_id, attempt_id = self._complete_raw(
                     call_messages,
                     stage=stage,
                     json_schema=json_schema if mode == "json_schema" else None,
@@ -845,6 +1091,7 @@ class OpenAICompatibleClient:
                     max_tokens=max_tokens,
                     metadata=call_meta,
                     record_success=False,
+                    request_id=request_id,
                 )
             except httpx.HTTPStatusError as exc:
                 last_exc = exc
@@ -852,13 +1099,73 @@ class OpenAICompatibleClient:
                     exc.response.status_code in _SCHEMA_FALLBACK_STATUS_CODES
                     and idx + 1 < len(modes)
                 ):
+                    if _is_schema_specific_400(exc):
+                        schema_specific_failure = True
                     continue
                 raise
 
-            if self.settings.llm_json_mode == "auto" and idx > 0:
+            if self.settings.llm_json_mode == "auto" and idx > 0 and not schema_specific_failure:
                 with self._lock:
                     self._effective_json_mode = mode
-            return resp, request_id, attempt_id, call_meta
+            return resp, req_id, attempt_id, call_meta
+
+        if last_exc is not None:  # pragma: no cover - defensive
+            raise last_exc
+        raise RuntimeError("No JSON response_format candidates available")  # pragma: no cover
+
+    async def _acomplete_with_json_fallback(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        stage: str,
+        json_schema: dict[str, Any] | None,
+        temperature: float | None,
+        max_tokens: int | None,
+        metadata: dict[str, Any] | None,
+        request_id: str,
+    ) -> tuple[LLMResponse, str, str, dict[str, Any]]:
+        modes = self._json_mode_candidates(has_schema=json_schema is not None)
+        last_exc: Exception | None = None
+        schema_specific_failure = False
+        for idx, mode in enumerate(modes):
+            is_fallback = idx > 0 or (json_schema is not None and mode != "json_schema")
+            call_messages = (
+                _build_schema_hint_messages(
+                    messages,
+                    json_schema if is_fallback else None,
+                    require_json_word=(mode == "json_object"),
+                )
+                if (is_fallback or mode == "json_object")
+                else messages
+            )
+            call_meta = {**(metadata or {}), "json_mode": mode}
+            try:
+                resp, req_id, attempt_id = await self._acomplete_raw(
+                    call_messages,
+                    stage=stage,
+                    json_schema=json_schema if mode == "json_schema" else None,
+                    json_object=(mode == "json_object"),
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    metadata=call_meta,
+                    record_success=False,
+                    request_id=request_id,
+                )
+            except httpx.HTTPStatusError as exc:
+                last_exc = exc
+                if (
+                    exc.response.status_code in _SCHEMA_FALLBACK_STATUS_CODES
+                    and idx + 1 < len(modes)
+                ):
+                    if _is_schema_specific_400(exc):
+                        schema_specific_failure = True
+                    continue
+                raise
+
+            if self.settings.llm_json_mode == "auto" and idx > 0 and not schema_specific_failure:
+                with self._lock:
+                    self._effective_json_mode = mode
+            return resp, req_id, attempt_id, call_meta
 
         if last_exc is not None:  # pragma: no cover - defensive
             raise last_exc
@@ -874,9 +1181,10 @@ class OpenAICompatibleClient:
         max_tokens: int | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> Any:
-        validator = Draft202012Validator(json_schema) if json_schema is not None else None
+        validator = StrictValidator(json_schema) if json_schema is not None else None
         work_messages = [dict(m) for m in messages]
         max_repairs = self.settings.llm_json_repair_retries
+        logical_request_id = f"REQ_{uuid.uuid4().hex[:12]}"
 
         with get_tracer().start_span(
             "llm.complete_json",
@@ -904,6 +1212,129 @@ class OpenAICompatibleClient:
                         temperature=temperature,
                         max_tokens=max_tokens,
                         metadata=call_meta,
+                        request_id=logical_request_id,
+                    )
+                )
+                total_in += response.usage["input_tokens"]
+                total_out += response.usage["output_tokens"]
+                total_tok += response.usage["total_tokens"]
+                try:
+                    parsed = strict_json_loads(_extract_json_block(response.content))
+                    if validator is not None:
+                        validator.validate(parsed)
+                    self.ledger.append(
+                        request_id=request_id,
+                        attempt_id=attempt_id,
+                        stage=stage,
+                        model=response.model,
+                        status="success",
+                        latency_ms=response.latency_ms,
+                        schema_valid=(True if validator is not None else None),
+                        usage=response.usage,
+                        metadata=resolved_meta,
+                    )
+                    span.set_attributes(
+                        {
+                            "llm.model": response.model,
+                            "llm.json_mode": resolved_meta.get("json_mode"),
+                            "llm.schema_valid": True if validator is not None else None,
+                            "llm.repair_attempts": repair_idx,
+                            "llm.input_tokens": total_in,
+                            "llm.output_tokens": total_out,
+                            "llm.total_tokens": total_tok,
+                        }
+                    )
+                    span.set_content_attribute("llm.response_preview", response.content)
+                    return parsed
+                except (ValueError, ValidationError) as exc:
+                    self.ledger.append(
+                        request_id=request_id,
+                        attempt_id=attempt_id,
+                        stage=stage,
+                        model=response.model,
+                        status="schema_failed",
+                        latency_ms=response.latency_ms,
+                        schema_valid=False,
+                        usage=response.usage,
+                        error_type=type(exc).__name__,
+                        metadata=resolved_meta,
+                    )
+                    span.add_event(
+                        "json_validation_failed",
+                        {
+                            "repair_attempt": repair_idx,
+                            "error_type": type(exc).__name__,
+                            "json_mode": resolved_meta.get("json_mode"),
+                        },
+                    )
+                    if repair_idx >= max_repairs:
+                        span.set_attributes(
+                            {
+                                "llm.schema_valid": False,
+                                "llm.repair_attempts": repair_idx,
+                                "llm.input_tokens": total_in,
+                                "llm.output_tokens": total_out,
+                                "llm.total_tokens": total_tok,
+                            }
+                        )
+                        raise
+                    err_summary = _format_validation_error(exc)
+                    work_messages.append({"role": "assistant", "content": response.content})
+                    work_messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                f"上一次输出的 JSON 未通过校验（{err_summary}）。"
+                                "请修正错误并仅输出一个严格合法的 JSON，"
+                                "不要附加任何解释或多余字符。"
+                            ),
+                        }
+                    )
+
+            raise RuntimeError("Unreachable JSON repair exhaustion")  # pragma: no cover
+
+    async def acomplete_json(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        stage: str,
+        json_schema: dict[str, Any] | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> Any:
+        validator = StrictValidator(json_schema) if json_schema is not None else None
+        work_messages = [dict(m) for m in messages]
+        max_repairs = self.settings.llm_json_repair_retries
+        logical_request_id = f"REQ_{uuid.uuid4().hex[:12]}"
+
+        async with get_tracer().astart_span(
+            "llm.acomplete_json",
+            kind="llm",
+            attributes={
+                "llm.mode": "live",
+                "llm.stage": stage,
+                "llm.model": self.settings.llm_model,
+                "llm.has_schema": json_schema is not None,
+                "llm.message_count": len(messages),
+            },
+        ) as span:
+            total_in = 0
+            total_out = 0
+            total_tok = 0
+            for repair_idx in range(max_repairs + 1):
+                call_meta = dict(metadata or {})
+                if repair_idx > 0:
+                    call_meta["repair_attempt"] = repair_idx
+                response, request_id, attempt_id, resolved_meta = (
+                    await self._acomplete_with_json_fallback(
+                        work_messages,
+                        stage=stage,
+                        json_schema=json_schema,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        metadata=call_meta,
+                        request_id=logical_request_id,
                     )
                 )
                 total_in += response.usage["input_tokens"]
@@ -1057,6 +1488,11 @@ class OpenAICompatibleClient:
                             if assembler.done:
                                 break
 
+                    if not assembler.is_complete:
+                        raise httpx.RemoteProtocolError(
+                            "Incomplete SSE stream: closed before [DONE] or finish_reason"
+                        )
+
                     elapsed = (time.perf_counter() - started) * 1000.0
                     final_resp = assembler.build_response(latency_ms=elapsed)
                     self.ledger.append(
@@ -1124,6 +1560,20 @@ class OpenAICompatibleClient:
                             time.sleep(delay)
                         attempt += 1
                         continue
+                    raise
+                except Exception as exc:
+                    elapsed = (time.perf_counter() - started) * 1000.0
+                    self.ledger.append(
+                        request_id=request_id,
+                        attempt_id=attempt_id,
+                        stage=stage,
+                        model=self.settings.llm_model,
+                        status="failed",
+                        latency_ms=elapsed,
+                        schema_valid=None,
+                        error_type=type(exc).__name__,
+                        metadata={**(metadata or {}), "stream": True, "attempt": attempt},
+                    )
                     raise
 
     async def astream_complete(
@@ -1199,6 +1649,11 @@ class OpenAICompatibleClient:
                             if assembler.done:
                                 break
 
+                    if not assembler.is_complete:
+                        raise httpx.RemoteProtocolError(
+                            "Incomplete SSE stream: closed before [DONE] or finish_reason"
+                        )
+
                     elapsed = (time.perf_counter() - started) * 1000.0
                     final_resp = assembler.build_response(latency_ms=elapsed)
                     self.ledger.append(
@@ -1267,6 +1722,20 @@ class OpenAICompatibleClient:
                         attempt += 1
                         continue
                     raise
+                except Exception as exc:
+                    elapsed = (time.perf_counter() - started) * 1000.0
+                    self.ledger.append(
+                        request_id=request_id,
+                        attempt_id=attempt_id,
+                        stage=stage,
+                        model=self.settings.llm_model,
+                        status="failed",
+                        latency_ms=elapsed,
+                        schema_valid=None,
+                        error_type=type(exc).__name__,
+                        metadata={**(metadata or {}), "stream": True, "attempt": attempt},
+                    )
+                    raise
 
     def embed(self, texts: list[str]) -> list[list[float]] | None:
         if not self.settings.embeddings_enabled or not texts:
@@ -1286,6 +1755,36 @@ class OpenAICompatibleClient:
             api_key = self.settings.embedding_api_key or self.settings.llm_api_key
             request_id = f"REQ_{uuid.uuid4().hex[:12]}"
             data, _ = self._post_json_with_retry(
+                url=url,
+                api_key=api_key,
+                payload=payload,
+                request_id=request_id,
+                stage="embedding",
+                record_ledger=False,
+            )
+            items = sorted(data.get("data") or [], key=lambda item: item.get("index", 0))
+            vectors = [list(map(float, item["embedding"])) for item in items]
+            span.set_attribute("llm.vector_count", len(vectors))
+            return vectors
+
+    async def aembed(self, texts: list[str]) -> list[list[float]] | None:
+        if not self.settings.embeddings_enabled or not texts:
+            return None
+        async with get_tracer().astart_span(
+            "llm.aembed",
+            kind="llm",
+            attributes={
+                "llm.mode": "live",
+                "llm.stage": "embedding",
+                "llm.model": self.settings.embedding_model,
+                "llm.batch_size": len(texts),
+            },
+        ) as span:
+            url = f"{self.settings.embedding_base_url}/embeddings"
+            payload = {"model": self.settings.embedding_model, "input": texts}
+            api_key = self.settings.embedding_api_key or self.settings.llm_api_key
+            request_id = f"REQ_{uuid.uuid4().hex[:12]}"
+            data, _ = await self._apost_json_with_retry(
                 url=url,
                 api_key=api_key,
                 payload=payload,

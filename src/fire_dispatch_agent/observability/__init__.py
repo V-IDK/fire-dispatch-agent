@@ -19,6 +19,7 @@ from fire_dispatch_agent.observability.tracer import (
     load_jsonl_spans,
     reset_tracer,
     sanitize_attributes,
+    use_tracer,
 )
 
 __all__ = [
@@ -40,4 +41,5 @@ __all__ = [
     "load_jsonl_spans",
     "reset_tracer",
     "sanitize_attributes",
+    "use_tracer",
 ]

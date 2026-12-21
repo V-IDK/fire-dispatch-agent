@@ -2,20 +2,36 @@
 
 from __future__ import annotations
 
+import os
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 def detect_project_root() -> Path:
-    """Resolve the repository root containing `configs/` and `schemas/`."""
+    """Resolve the repository root containing `configs/` and `schemas/`.
+
+    Search order:
+    1. Explicit `FDA_PROJECT_ROOT` environment variable (supports non-editable installs).
+    2. Editable source tree parent containing `pyproject.toml` or `configs/`.
+    3. Current working directory or ancestors containing `pyproject.toml` or `configs/+schemas/`.
+    """
+    env_root = os.environ.get("FDA_PROJECT_ROOT", "").strip()
+    if env_root:
+        return Path(env_root).expanduser().resolve()
     candidate = Path(__file__).resolve().parents[2]
     if (candidate / "pyproject.toml").is_file() or (candidate / "configs").is_dir():
         return candidate
-    return Path.cwd().resolve()
+    cwd = Path.cwd().resolve()
+    for parent in (cwd, *cwd.parents):
+        if (parent / "pyproject.toml").is_file() or (
+            (parent / "configs").is_dir() and (parent / "schemas").is_dir()
+        ):
+            return parent
+    return cwd
 
 
 class Settings(BaseSettings):
@@ -23,7 +39,7 @@ class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(
         env_prefix="FDA_",
-        env_file=".env",
+        env_file=(detect_project_root() / ".env", ".env"),
         env_file_encoding="utf-8",
         extra="ignore",
     )
@@ -35,7 +51,7 @@ class Settings(BaseSettings):
 
     # OpenAI-compatible Chat Completions settings
     llm_base_url: str = Field(default="https://api.openai.com/v1")
-    llm_api_key: str = Field(default="")
+    llm_api_key: str = Field(default="", repr=False)
     llm_model: str = Field(default="gpt-4o-mini")
     llm_temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     llm_timeout_seconds: float = Field(default=60.0, gt=0.0)
@@ -60,8 +76,9 @@ class Settings(BaseSettings):
 
     # Optional OpenAI-compatible Embeddings settings (omitted -> local BM25/lexical hybrid)
     embedding_base_url: str = Field(default="")
-    embedding_api_key: str = Field(default="")
+    embedding_api_key: str = Field(default="", repr=False)
     embedding_model: str = Field(default="")
+    embedding_batch_size: int = Field(default=16, ge=1, le=256)
     embedding_cache_path: Path | None = Field(
         default=None,
         description=(
@@ -117,6 +134,29 @@ class Settings(BaseSettings):
         if value is None:
             return ""
         return str(value).strip().rstrip("/")
+
+    @model_validator(mode="after")
+    def _validate_live_endpoints(self) -> Settings:
+        if self.mode == "live":
+            if not self.llm_base_url.startswith(("http://", "https://")):
+                raise ValueError(
+                    "FDA_LLM_BASE_URL must be an http:// or https:// URL when FDA_MODE=live"
+                )
+            if not self.llm_model.strip():
+                raise ValueError("FDA_LLM_MODEL must not be empty when FDA_MODE=live")
+        if self.embedding_base_url and not self.embedding_base_url.startswith(
+            ("http://", "https://")
+        ):
+            raise ValueError("FDA_EMBEDDING_BASE_URL must be an http:// or https:// URL")
+        return self
+
+    def safe_dump(self) -> dict[str, Any]:
+        """Return a serializable settings dict with API keys redacted."""
+        data = self.model_dump()
+        for key in ("llm_api_key", "embedding_api_key"):
+            if data.get(key):
+                data[key] = "[REDACTED]"
+        return data
 
     def resolve_path(self, path: Path) -> Path:
         """Resolve a possibly relative path against `project_root`."""

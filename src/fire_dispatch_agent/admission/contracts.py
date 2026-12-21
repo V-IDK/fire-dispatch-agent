@@ -7,20 +7,25 @@ extracts facts, executes state updates, or invents missing references.
 from __future__ import annotations
 
 import csv
-import hashlib
 import json
-import math
 from collections.abc import Mapping
 from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from jsonschema import Draft202012Validator, validators
+from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 
 from fire_dispatch_agent.admission.errors import ContractValidationError
 from fire_dispatch_agent.config import detect_project_root
+from fire_dispatch_agent.json_utils import (
+    STRICT_TYPES,
+    StrictValidator,
+    canonical_hash,
+    json_dumps_canonical,
+    strict_json_loads,
+)
 
 VERSION = "A_v2_candidate.1"
 DEFAULT_ROOT = detect_project_root()
@@ -43,65 +48,13 @@ IDENTIFIERS: dict[str, tuple[str, str]] = {
 KINDS = set(IDENTIFIERS) | {"task_input"}
 FIXED_CASE = ("incident_id", "call_id", "text_version", "content_hash")
 
-STRICT_TYPES = Draft202012Validator.TYPE_CHECKER.redefine(
-    "integer", lambda checker, value: type(value) is int
-).redefine(
-    "number",
-    lambda checker, value: (
-        type(value) in (int, float) and (type(value) is int or math.isfinite(value))
-    ),
+__all_reexports__ = (
+    STRICT_TYPES,
+    StrictValidator,
+    canonical_hash,
+    json_dumps_canonical,
+    strict_json_loads,
 )
-StrictValidator = validators.extend(Draft202012Validator, type_checker=STRICT_TYPES)
-
-
-def json_dumps_canonical(value: Any) -> str:
-    """Serialize to deterministic UTF-8 JSON (sorted keys, compact, finite numbers only)."""
-    return json.dumps(
-        value,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
-    )
-
-
-def canonical_hash(value: Any) -> str:
-    """Compute SHA-256 hex digest of deterministic canonical JSON."""
-    return hashlib.sha256(json_dumps_canonical(value).encode("utf-8")).hexdigest()
-
-
-def strict_json_loads(text: str) -> Any:
-    """Parse JSON strictly: reject duplicate keys, NaN/Infinity, and non-finite floats."""
-
-    def _reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        result: dict[str, Any] = {}
-        for key, item in pairs:
-            if key in result:
-                raise ValueError(f"Duplicate JSON key: {key}")
-            result[key] = item
-        return result
-
-    def _reject_constant(token: str) -> Any:
-        raise ValueError(f"Non-finite JSON number: {token}")
-
-    parsed = json.loads(
-        text,
-        object_pairs_hook=_reject_duplicates,
-        parse_constant=_reject_constant,
-    )
-
-    def _check_finite(obj: Any) -> None:
-        if isinstance(obj, float) and not math.isfinite(obj):
-            raise ValueError("Non-finite JSON number")
-        if isinstance(obj, dict):
-            for nested in obj.values():
-                _check_finite(nested)
-        elif isinstance(obj, list):
-            for nested in obj:
-                _check_finite(nested)
-
-    _check_finite(parsed)
-    return parsed
 
 
 @lru_cache(maxsize=64)

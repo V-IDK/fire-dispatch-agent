@@ -603,6 +603,17 @@ class CommandToolset:
         ]
 
     def dispatch(self, name: str, arguments: dict[str, Any]) -> str:
+        if isinstance(arguments, dict) and arguments.get("_parse_error"):
+            return json.dumps(
+                {
+                    "success": False,
+                    "error": (
+                        f"工具 {name} 参数 JSON 解析失败（{arguments['_parse_error']}），"
+                        "请重新输出严格合法的 JSON 参数对象。"
+                    ),
+                },
+                ensure_ascii=False,
+            )
         if name == "get_upstream_incident_context":
             out = self.get_upstream_incident_context(arguments.get("incident_id"))
         elif name == "execute_sql":

@@ -11,7 +11,11 @@ import httpx
 import pytest
 
 from fire_dispatch_agent.command import CommandAgent
-from fire_dispatch_agent.config import Settings, detect_project_root
+from fire_dispatch_agent.config import (
+    Settings,
+    clear_settings_cache,
+    detect_project_root,
+)
 from fire_dispatch_agent.intake import run_intake_pipeline
 from fire_dispatch_agent.llm import OpenAICompatibleClient
 from fire_dispatch_agent.observability import (
@@ -21,9 +25,11 @@ from fire_dispatch_agent.observability import (
     configure_tracer,
     get_current_span_id,
     get_current_trace_id,
+    get_tracer,
     load_jsonl_spans,
     reset_tracer,
     sanitize_attributes,
+    use_tracer,
 )
 from fire_dispatch_agent.storage import seed_sandbox
 
@@ -275,3 +281,77 @@ async def test_command_agent_async_live_react_produces_full_span_tree(tmp_path: 
         assert "高发区域" in tree["roots"][0]["attributes"]["command.query"]
     finally:
         reset_tracer()
+
+
+@pytest.mark.asyncio
+async def test_astart_span_handles_cross_context_generator_close_and_emits_span() -> None:
+    tracer = Tracer(enabled=True)
+
+    async def sse_gen():
+        async with tracer.astart_span("sse.stream", kind="server") as span:
+            yield span.trace_id
+            yield "second"
+
+    gen = sse_gen()
+    trace_id = await gen.__anext__()
+    # Simulate Starlette/uvicorn finalizing the async generator from another Task/Context
+    await asyncio.create_task(gen.aclose())
+
+    tree = tracer.store.get_trace_tree(trace_id)
+    assert tree is not None
+    assert tree["summary"]["status"] == "ok"
+    assert tree["summary"]["error_count"] == 0
+    assert tree["summary"]["span_count"] == 1
+    assert any(ev["name"] == "generator_closed" for ev in tree["roots"][0]["events"])
+
+
+def test_get_tracer_lazily_respects_env_settings_and_value_redaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    jsonl_path = tmp_path / "env_traces.jsonl"
+    reset_tracer()
+    clear_settings_cache()
+    monkeypatch.setenv("FDA_TRACE_ENABLED", "true")
+    monkeypatch.setenv("FDA_TRACE_PATH", str(jsonl_path))
+    try:
+        tracer = get_tracer()
+        with pytest.raises(RuntimeError):
+            with tracer.start_span("err.leak") as span:
+                span.set_attribute(
+                    "endpoint",
+                    "https://user:pass123@api.local/v1?api_key=abc999",
+                )
+                raise RuntimeError("Authorization Bearer secret_token_123456 sk-abcdef1234567890")
+
+        tree = tracer.store.get_trace_tree(span.trace_id)
+        assert tree is not None
+        root = tree["roots"][0]
+        assert "pass123" not in root["attributes"]["endpoint"]
+        assert "abc999" not in root["attributes"]["endpoint"]
+        assert "secret_token_123456" not in (root["error_message"] or "")
+        assert "sk-abcdef1234567890" not in (root["error_message"] or "")
+        assert jsonl_path.is_file()
+        assert len(load_jsonl_spans(jsonl_path)) == 1
+    finally:
+        reset_tracer()
+        clear_settings_cache()
+
+
+def test_use_tracer_isolates_concurrent_tracers_and_bounds_spans_per_trace() -> None:
+    store_a = InMemoryTraceStore(max_traces=10, max_spans_per_trace=3)
+    tracer_a = Tracer(enabled=True, store=store_a)
+    tracer_b = Tracer(enabled=True)
+
+    with use_tracer(tracer_a):
+        with get_tracer().start_span("op_a") as root_a:
+            for idx in range(5):
+                with get_tracer().start_span(f"child_{idx}"):
+                    pass
+        with use_tracer(tracer_b):
+            with get_tracer().start_span("op_b") as root_b:
+                pass
+
+    assert len(store_a.get_spans(root_a.trace_id)) == 3
+    assert store_a.get_trace_tree(root_b.trace_id) is None
+    assert tracer_b.store.get_trace_tree(root_b.trace_id) is not None

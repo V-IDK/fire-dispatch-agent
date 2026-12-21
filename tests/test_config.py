@@ -2,9 +2,19 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from pathlib import Path
 
-from fire_dispatch_agent.config import Settings, clear_settings_cache, get_settings
+import pytest
+from pydantic import ValidationError
+
+from fire_dispatch_agent.config import (
+    Settings,
+    clear_settings_cache,
+    detect_project_root,
+    get_settings,
+)
 
 
 def test_default_settings_are_offline() -> None:
@@ -40,3 +50,51 @@ def test_resolve_path_handles_relative_and_absolute(tmp_path: Path) -> None:
     )
     absolute = (tmp_path / "other" / "file.json").resolve()
     assert settings.resolve_path(absolute) == absolute
+
+
+def test_settings_hides_api_keys_validates_live_urls_and_project_root_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(
+        _env_file=None,
+        mode="live",
+        llm_base_url="https://example.invalid/v1",
+        llm_api_key="sk-secret-do-not-print",
+        embedding_api_key="sk-embed-secret",
+    )
+    assert "sk-secret-do-not-print" not in repr(settings)
+    assert "sk-embed-secret" not in repr(settings)
+    safe = settings.safe_dump()
+    assert safe["llm_api_key"] == "[REDACTED]"
+    assert safe["embedding_api_key"] == "[REDACTED]"
+
+    with pytest.raises(ValidationError, match="http:// or https://"):
+        Settings(_env_file=None, mode="live", llm_base_url="")
+
+    with pytest.raises(ValidationError, match="http:// or https://"):
+        Settings(_env_file=None, mode="offline", embedding_base_url="ftp://bad.local")
+
+    monkeypatch.setenv("FDA_PROJECT_ROOT", str(tmp_path))
+    assert detect_project_root() == tmp_path.resolve()
+
+
+def test_layer1_modules_do_not_import_upper_layers() -> None:
+    code = (
+        "import sys;"
+        "import fire_dispatch_agent.config, fire_dispatch_agent.json_utils, "
+        "fire_dispatch_agent.llm, fire_dispatch_agent.knowledge, "
+        "fire_dispatch_agent.observability;"
+        "leaked = [m for m in sys.modules if m.startswith(("
+        "'fire_dispatch_agent.storage', 'fire_dispatch_agent.admission', "
+        "'fire_dispatch_agent.intake', 'fire_dispatch_agent.reporting', "
+        "'fire_dispatch_agent.command', 'fire_dispatch_agent.api'))];"
+        "assert not leaked, f'Layer 1 leaked upper modules: {leaked}'"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr

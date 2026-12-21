@@ -5,9 +5,11 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import threading
-from collections import Counter
+import uuid
+from collections import Counter, OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -15,6 +17,21 @@ from typing import Any
 from fire_dispatch_agent.config import detect_project_root
 from fire_dispatch_agent.llm.gateway import LLMClient
 from fire_dispatch_agent.observability import get_tracer
+
+_CACHE_PATH_LOCKS_GUARD = threading.Lock()
+_CACHE_PATH_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _cache_lock_for_path(path: Path | None) -> threading.RLock:
+    if path is None:
+        return threading.RLock()
+    key = str(path)
+    with _CACHE_PATH_LOCKS_GUARD:
+        lock = _CACHE_PATH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _CACHE_PATH_LOCKS[key] = lock
+        return lock
 
 VALID_ROLES = ("SCENE", "ALIAS", "WRITING", "CASE", "SOP", "SCHEMA_DICT")
 UPSTREAM_ROLES = ("SCENE", "ALIAS", "WRITING", "CASE")
@@ -85,11 +102,12 @@ DOC_HINTS = (
 )
 
 # High-frequency Chinese function chars dropped from unigrams (bigrams still preserved)
-_ZH_STOPWORDS = frozenset("的了是在有和与及也就都而或这那把被让对将之个为以于吗呢啊吧呀嘛")
+_ZH_STOPWORDS = frozenset("的了是在有和与及也就都而或这那把被让对将之个为以于吗呢啊吧呀嘛不")
 
 _TABLE_DICT_MARK = re.compile(r"【字段列表】|数据类型\s*[:：]|表\s*[:：].*?\(\w+\)")
 _TABLE_PATTERN = re.compile(r"表[：:]\s*([^\n(（]+?)\s*[（(]\s*([A-Za-z0-9_]+)\s*[)）]")
 _DATA_TYPE_PATTERN = re.compile(r"数据类型\s*\*{0,2}\s*[：:]\s*([A-Za-z0-9_\-]+)")
+_META_HEADER_LINE_RE = re.compile(r"^(?:表\s*[：:]|数据类型\s*\*{0,2}\s*[：:]|【字段列表】)")
 _TOKEN_WORD_RE = re.compile(r"[a-z0-9_]+|[\u4e00-\u9fff]+")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？；.!?\n])")
 
@@ -126,12 +144,25 @@ def _split_long_section(
         return [(title, content)]
 
     lines = content.splitlines()
-    header = lines[0] if lines and lines[0].startswith("## ") else f"## {title}"
-    body = "\n".join(lines[1:]).strip() if (lines and lines[0].startswith("## ")) else content
+    header_lines: list[str] = []
+    body_start = 0
+    if lines and lines[0].startswith("## "):
+        header_lines.append(lines[0])
+        body_start = 1
+    else:
+        header_lines.append(f"## {title}")
+
+    # Preserve leading structured metadata lines (e.g. SCHEMA_DICT table/type/field markers)
+    # on every chunk so split table chunks remain discoverable by `retrieve_dual_intent`.
+    while body_start < len(lines) and _META_HEADER_LINE_RE.match(lines[body_start].strip()):
+        header_lines.append(lines[body_start])
+        body_start += 1
+
+    body = "\n".join(lines[body_start:]).strip()
     if not body:
         return [(title, content)]
 
-    prefix = f"{header}\n"
+    prefix = "\n".join(header_lines) + "\n"
     budget = max(120, max_chunk_chars - len(prefix))
     overlap = max(0, min(chunk_overlap, budget // 3))
 
@@ -276,6 +307,7 @@ class LocalHybridRetriever:
         llm_client: LLMClient | None = None,
         embedding_cache_path: str | Path | None = None,
         embedding_model: str = "",
+        embedding_batch_size: int = 16,
         max_chunk_chars: int = 1000,
         chunk_overlap: int = 150,
     ) -> None:
@@ -289,13 +321,17 @@ class LocalHybridRetriever:
             Path(embedding_cache_path).resolve() if embedding_cache_path is not None else None
         )
         self.embedding_model = embedding_model.strip() or "default"
+        self.embedding_batch_size = max(1, embedding_batch_size)
         self.max_chunk_chars = max_chunk_chars
         self.chunk_overlap = chunk_overlap
         self.cards: list[KnowledgeCard] = []
         self._doc_freqs: dict[str, Counter[str]] = {}
         self._avg_len: dict[str, float] = {}
+        self._card_tfs: dict[str, Counter[str]] = {}
         self._embeddings: dict[str, list[float]] = {}
+        self._query_embed_cache: OrderedDict[tuple[str, str], list[float]] = OrderedDict()
         self._cache_lock = threading.RLock()
+        self._disk_lock = _cache_lock_for_path(self.embedding_cache_path)
         self.reload()
 
     def _cache_key(self, card: KnowledgeCard) -> str:
@@ -304,10 +340,11 @@ class LocalHybridRetriever:
     def _load_embedding_cache(self) -> None:
         if self.embedding_cache_path is None or not self.embedding_cache_path.is_file():
             return
-        try:
-            raw = json.loads(self.embedding_cache_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return
+        with self._disk_lock:
+            try:
+                raw = json.loads(self.embedding_cache_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return
         entries = raw.get("entries") if isinstance(raw, dict) else None
         if not isinstance(entries, dict):
             return
@@ -319,15 +356,39 @@ class LocalHybridRetriever:
     def _save_embedding_cache(self) -> None:
         if self.embedding_cache_path is None:
             return
-        self.embedding_cache_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._cache_lock:
-            payload = {"version": 1, "entries": dict(self._embeddings)}
-        tmp_path = self.embedding_cache_path.with_suffix(self.embedding_cache_path.suffix + ".tmp")
-        tmp_path.write_text(
-            json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
-            encoding="utf-8",
-        )
-        tmp_path.replace(self.embedding_cache_path)
+        with self._disk_lock:
+            self.embedding_cache_path.parent.mkdir(parents=True, exist_ok=True)
+            merged_entries: dict[str, list[float]] = {}
+            if self.embedding_cache_path.is_file():
+                try:
+                    existing = json.loads(self.embedding_cache_path.read_text(encoding="utf-8"))
+                    if isinstance(existing, dict) and isinstance(existing.get("entries"), dict):
+                        for k, v in existing["entries"].items():
+                            if isinstance(k, str) and isinstance(v, list) and v:
+                                merged_entries[k] = [float(x) for x in v]
+                except (OSError, ValueError):
+                    pass
+            with self._cache_lock:
+                merged_entries.update(self._embeddings)
+                self._embeddings.update(merged_entries)
+
+            payload = {"version": 1, "entries": merged_entries}
+            unique_tmp = self.embedding_cache_path.parent / (
+                f".{self.embedding_cache_path.name}."
+                f"{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+            )
+            try:
+                unique_tmp.write_text(
+                    json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                    encoding="utf-8",
+                )
+                os.replace(unique_tmp, self.embedding_cache_path)
+            finally:
+                if unique_tmp.exists():
+                    try:
+                        unique_tmp.unlink()
+                    except OSError:
+                        pass
 
     def reload(self) -> None:
         self.cards = []
@@ -421,15 +482,17 @@ class LocalHybridRetriever:
     def _build_bm25_index(self) -> None:
         self._doc_freqs = {}
         self._avg_len = {}
+        self._card_tfs = {}
         by_role: dict[str, list[KnowledgeCard]] = {}
         for card in self.cards:
+            self._card_tfs[card.rule_id] = Counter(card.tokens)
             by_role.setdefault(card.role, []).append(card)
         for role, items in by_role.items():
             df: Counter[str] = Counter()
             total_len = 0
             for card in items:
                 total_len += len(card.tokens)
-                for tok in set(card.tokens):
+                for tok in self._card_tfs[card.rule_id]:
                     df[tok] += 1
             self._doc_freqs[role] = df
             self._avg_len[role] = total_len / max(1, len(items))
@@ -442,7 +505,7 @@ class LocalHybridRetriever:
         top_k: int = 5,
         min_score: float = 0.0,
     ) -> list[tuple[KnowledgeCard, float]]:
-        """Dual-path retrieval: BM25 lexical + full-pool semantic vector union fusion."""
+        """Dual-path retrieval: pooled BM25 lexical + full-pool semantic vector union fusion."""
         query_tokens = tokenize(query)
         if not query_tokens:
             return []
@@ -452,35 +515,48 @@ class LocalHybridRetriever:
             return []
 
         pool_by_id = {card.rule_id: card for card in pool}
-        role_counts = Counter(c.role for c in self.cards)
+        unique_query_tokens = set(query_tokens)
 
-        # Path 1: BM25 lexical scoring over the target role pool
+        # Compute IDF & avg_len over the combined target pool (eliminates cross-role IDF bias)
+        n_docs = len(pool)
+        if len(target_roles) == 1:
+            only_role = next(iter(target_roles))
+            pool_df = self._doc_freqs.get(only_role, Counter())
+            pool_avg_len = self._avg_len.get(only_role, 1.0)
+        else:
+            pool_df = Counter()
+            total_pool_len = 0
+            for card in pool:
+                total_pool_len += len(card.tokens)
+                for tok in self._card_tfs[card.rule_id]:
+                    pool_df[tok] += 1
+            pool_avg_len = total_pool_len / max(1, n_docs)
+
+        # Path 1: BM25 lexical scoring with absolute coverage-weighted saturation (no max_lex floor)
         k1, b = 1.5, 0.75
-        lexical_raw: dict[str, float] = {}
+        lexical_norm: dict[str, float] = {}
         for card in pool:
-            n_docs = max(1, role_counts[card.role])
-            df = self._doc_freqs.get(card.role, Counter())
-            avg_len = self._avg_len.get(card.role, 1.0)
-            tf = Counter(card.tokens)
+            tf = self._card_tfs[card.rule_id]
             doc_len = len(card.tokens)
-            score = 0.0
+            raw = 0.0
             for tok in query_tokens:
                 freq = tf.get(tok, 0)
                 if freq == 0:
                     continue
-                idf = math.log(1.0 + (n_docs - df[tok] + 0.5) / (df[tok] + 0.5))
-                denom = freq + k1 * (1.0 - b + b * (doc_len / max(1.0, avg_len)))
-                score += idf * (freq * (k1 + 1.0)) / denom
-            if score > 0.0:
-                lexical_raw[card.rule_id] = score
+                doc_freq = pool_df.get(tok, 0)
+                idf = math.log(1.0 + (n_docs - doc_freq + 0.5) / (doc_freq + 0.5))
+                denom = freq + k1 * (1.0 - b + b * (doc_len / max(1.0, pool_avg_len)))
+                raw += idf * (freq * (k1 + 1.0)) / denom
+            if raw > 0.0:
+                matched_unique = sum(1 for tok in unique_query_tokens if tf.get(tok, 0) > 0)
+                coverage = matched_unique / max(1, len(unique_query_tokens))
+                saturated = raw / (raw + 5.0)
+                lexical_norm[card.rule_id] = min(
+                    1.0,
+                    saturated * (0.2 + 0.8 * math.sqrt(coverage)),
+                )
 
-        lexical_norm: dict[str, float] = {}
-        if lexical_raw:
-            max_lex = max(lexical_raw.values()) or 1.0
-            for rid, raw in lexical_raw.items():
-                lexical_norm[rid] = min(1.0, (raw / (raw + 3.0)) * 0.6 + (raw / max_lex) * 0.4)
-
-        # Path 2: Independent full-pool semantic vector recall (when embeddings are enabled)
+        # Path 2: Independent full-pool semantic vector recall (degrades cleanly to BM25 on error)
         vec_scores: dict[str, float] = {}
         if self.llm_client is not None:
             vec_scores = self._vector_scores(query, pool)
@@ -502,24 +578,56 @@ class LocalHybridRetriever:
         ranked = sorted(fused, key=lambda pair: (-pair[1], pair[0].rule_id))
         return [(c, round(s, 4)) for c, s in ranked if s >= min_score][:top_k]
 
+    def _get_query_embedding(self, query: str) -> list[float] | None:
+        if self.llm_client is None:
+            return None
+        cache_key = (self.embedding_model, query)
+        with self._cache_lock:
+            cached = self._query_embed_cache.get(cache_key)
+            if cached is not None:
+                self._query_embed_cache.move_to_end(cache_key)
+                return cached
+        try:
+            q_vecs = self.llm_client.embed([query])
+        except Exception:
+            return None
+        if not q_vecs or not q_vecs[0]:
+            return None
+        vec = [float(v) for v in q_vecs[0]]
+        with self._cache_lock:
+            self._query_embed_cache[cache_key] = vec
+            while len(self._query_embed_cache) > 64:
+                self._query_embed_cache.popitem(last=False)
+        return vec
+
     def _vector_scores(self, query: str, cards: list[KnowledgeCard]) -> dict[str, float]:
         if self.llm_client is None or not cards:
             return {}
         with self._cache_lock:
             missing = [c for c in cards if self._cache_key(c) not in self._embeddings]
         if missing:
-            vectors = self.llm_client.embed([c.content for c in missing])
-            if vectors is None:
-                return {}
-            with self._cache_lock:
-                for card, vec in zip(missing, vectors, strict=False):
-                    self._embeddings[self._cache_key(card)] = vec
-            self._save_embedding_cache()
+            added_any = False
+            for start in range(0, len(missing), self.embedding_batch_size):
+                batch = missing[start : start + self.embedding_batch_size]
+                try:
+                    vectors = self.llm_client.embed([c.content for c in batch])
+                except Exception:
+                    return {}
+                if vectors is None or len(vectors) != len(batch):
+                    return {}
+                with self._cache_lock:
+                    for card, vec in zip(batch, vectors, strict=True):
+                        self._embeddings[self._cache_key(card)] = [float(v) for v in vec]
+                added_any = True
+            if added_any:
+                try:
+                    self._save_embedding_cache()
+                except OSError:
+                    pass
 
-        q_vecs = self.llm_client.embed([query])
-        if not q_vecs:
+        q_vec = self._get_query_embedding(query)
+        if q_vec is None:
             return {}
-        q_vec = q_vecs[0]
         with self._cache_lock:
             return {
                 c.rule_id: _cosine(q_vec, self._embeddings[self._cache_key(c)])

@@ -12,6 +12,7 @@ from fire_dispatch_agent import __version__
 from fire_dispatch_agent.command.agent import CommandAgent
 from fire_dispatch_agent.config import Settings, detect_project_root, get_settings
 from fire_dispatch_agent.intake.pipeline import run_intake_pipeline
+from fire_dispatch_agent.observability import configure_tracer
 from fire_dispatch_agent.storage.sandbox import seed_sandbox
 
 DEFAULT_REPLAY_FIXTURE = detect_project_root() / "data" / "fixtures" / "call_fire_residential.json"
@@ -34,7 +35,10 @@ def _resolve_runtime(
         db_path = Path(db_arg).resolve()
     else:
         db_path = base.resolve_path(base.sandbox_db)
-    settings = base.model_copy(update={"mode": effective_mode, "sandbox_db": db_path})
+    settings = Settings.model_validate(
+        {**base.model_dump(), "mode": effective_mode, "sandbox_db": db_path}
+    )
+    configure_tracer(settings)
     return settings, db_path
 
 
@@ -143,57 +147,60 @@ def _cmd_chat(args: argparse.Namespace) -> int:
         seed_sandbox(db_path)
 
     agent = CommandAgent(settings=settings, db_path=db_path)
-    if args.query:
-        res = agent.ask(
-            args.query,
-            incident_id=args.incident_id,
-            conversation_id=args.conversation_id,
-            user_id=args.user_id,
-        )
-        if args.json:
-            print(
-                json.dumps(
-                    {
-                        "conversation_id": res.conversation_id,
-                        "incident_id": res.incident_id,
-                        "route_tier": res.route_tier,
-                        "scenario_id": res.scenario_id,
-                        "answer": res.answer,
-                        "thinking": res.thinking,
-                        "result_sets": res.result_sets,
-                        "charts": res.charts,
-                        "group_messages": res.group_messages,
-                        "upstream_context": res.upstream_context,
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                )
+    try:
+        if args.query:
+            res = agent.ask(
+                args.query,
+                incident_id=args.incident_id,
+                conversation_id=args.conversation_id,
+                user_id=args.user_id,
             )
-        else:
-            _print_command_answer(args.query, res)
-        return 0
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "conversation_id": res.conversation_id,
+                            "incident_id": res.incident_id,
+                            "route_tier": res.route_tier,
+                            "scenario_id": res.scenario_id,
+                            "answer": res.answer,
+                            "thinking": res.thinking,
+                            "result_sets": res.result_sets,
+                            "charts": res.charts,
+                            "group_messages": res.group_messages,
+                            "upstream_context": res.upstream_context,
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+            else:
+                _print_command_answer(args.query, res)
+            return 0
 
-    conv_id = args.conversation_id
-    print(
-        f"Fire Dispatch Agent interactive chat (mode={settings.mode}, "
-        f"incident_id={args.incident_id or 'none'}). Type 'exit' to quit."
-    )
-    while True:
-        try:
-            line = input("\nfda> ").strip()
-        except EOFError:
-            break
-        if not line or line.lower() in {"exit", "quit", "q"}:
-            break
-        res = agent.ask(
-            line,
-            incident_id=args.incident_id,
-            conversation_id=conv_id,
-            user_id=args.user_id,
+        conv_id = args.conversation_id
+        print(
+            f"Fire Dispatch Agent interactive chat (mode={settings.mode}, "
+            f"incident_id={args.incident_id or 'none'}). Type 'exit' to quit."
         )
-        conv_id = res.conversation_id
-        _print_command_answer(line, res)
-    return 0
+        while True:
+            try:
+                line = input("\nfda> ").strip()
+            except EOFError:
+                break
+            if not line or line.lower() in {"exit", "quit", "q"}:
+                break
+            res = agent.ask(
+                line,
+                incident_id=args.incident_id,
+                conversation_id=conv_id,
+                user_id=args.user_id,
+            )
+            conv_id = res.conversation_id
+            _print_command_answer(line, res)
+        return 0
+    finally:
+        agent.close()
 
 
 def _cmd_replay(args: argparse.Namespace) -> int:
@@ -209,40 +216,45 @@ def _cmd_replay(args: argparse.Namespace) -> int:
     )
     seed_sandbox(db_path)
     task_input = json.loads(fixture_path.read_text(encoding="utf-8"))
-    intake_res = run_intake_pipeline(
-        task_input,
-        close=True,
-        settings=settings,
-        db_path=db_path,
-    )
-    incident_id = str(intake_res["incident_id"])
-    rpt = _extract_report_summary(intake_res.get("report"))
-    view = intake_res.get("view") or {}
-
     agent = CommandAgent(settings=settings, db_path=db_path)
-    qa_outputs: list[dict[str, Any]] = []
-    conv_id: str | None = None
-    for idx, question in enumerate(DEFAULT_REPLAY_QUERIES):
-        q_incident = incident_id if idx < 2 else None
-        res = agent.ask(question, incident_id=q_incident, conversation_id=conv_id)
-        conv_id = res.conversation_id
-        qa_outputs.append(
-            {
-                "query": question,
-                "incident_id": q_incident,
-                "route_tier": res.route_tier,
-                "scenario_id": res.scenario_id,
-                "answer": res.answer,
-                "result_set_count": len(res.result_sets),
-                "charts": res.charts,
-                "group_message_count": (
-                    res.group_messages.get("message_count", 0) if res.group_messages else 0
-                ),
-                "has_upstream_context": bool(
-                    res.upstream_context and res.upstream_context.get("has_upstream_view")
-                ),
-            }
+    try:
+        intake_res = run_intake_pipeline(
+            task_input,
+            close=True,
+            settings=settings,
+            llm_client=agent.llm_client,
+            retriever=agent.retriever,
+            db_path=db_path,
         )
+        incident_id = str(intake_res["incident_id"])
+        rpt = _extract_report_summary(intake_res.get("report"))
+        view = intake_res.get("view") or {}
+
+        qa_outputs: list[dict[str, Any]] = []
+        conv_id: str | None = None
+        for idx, question in enumerate(DEFAULT_REPLAY_QUERIES):
+            q_incident = incident_id if idx < 2 else None
+            res = agent.ask(question, incident_id=q_incident, conversation_id=conv_id)
+            conv_id = res.conversation_id
+            qa_outputs.append(
+                {
+                    "query": question,
+                    "incident_id": q_incident,
+                    "route_tier": res.route_tier,
+                    "scenario_id": res.scenario_id,
+                    "answer": res.answer,
+                    "result_set_count": len(res.result_sets),
+                    "charts": res.charts,
+                    "group_message_count": (
+                        res.group_messages.get("message_count", 0) if res.group_messages else 0
+                    ),
+                    "has_upstream_context": bool(
+                        res.upstream_context and res.upstream_context.get("has_upstream_view")
+                    ),
+                }
+            )
+    finally:
+        agent.close()
 
     payload = {
         "mode": settings.mode,

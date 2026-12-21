@@ -99,12 +99,14 @@ class CommandAgent:
         self.db_path = (
             Path(db_path).resolve() if db_path is not None else self.settings.resolved_sandbox_db
         )
+        self._owns_llm_client = llm_client is None
         self.llm_client = llm_client or create_llm_client(self.settings)
         self.retriever = retriever or LocalHybridRetriever(
             self.settings.resolved_data_dir / "knowledge",
             llm_client=self.llm_client,
             embedding_cache_path=self.settings.resolved_embedding_cache_path,
             embedding_model=self.settings.embedding_model,
+            embedding_batch_size=self.settings.embedding_batch_size,
         )
         self.skill_loader = SkillSectionLoader(self.settings.resolved_configs_dir / "skills")
         self.scenario_registry = ScenarioRegistry(self.settings.resolved_configs_dir / "scenarios")
@@ -121,6 +123,20 @@ class CommandAgent:
         )
         self.trim_hook = MessageTrimHook(max_turns=self.settings.memory_max_turns, enabled=True)
         self.repo = StorageRepository(self.db_path)
+
+    def close(self) -> None:
+        """Close the managed synchronous LLM connection pool if owned by this agent."""
+        if self._owns_llm_client:
+            close_fn = getattr(self.llm_client, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+    async def aclose(self) -> None:
+        """Close the managed asynchronous LLM connection pool if owned by this agent."""
+        if self._owns_llm_client:
+            aclose_fn = getattr(self.llm_client, "aclose", None)
+            if callable(aclose_fn):
+                await aclose_fn()
 
     def _build_instruction(
         self,

@@ -192,3 +192,90 @@ def test_smart_chunking_preserves_preamble_splits_long_sections_and_filters_stop
     assert "的" not in toks
     assert "是" not in toks
     assert "消防" in toks
+
+
+def test_unrelated_query_does_not_pass_min_score_and_long_schema_chunks_keep_headers(
+    tmp_path: Path,
+) -> None:
+    retriever = LocalHybridRetriever()
+    unrelated = retriever.retrieve_dual_intent("今天天气不错，吃个饭1")
+    assert unrelated["success"] is False
+    assert unrelated["intent"] == "NONE"
+
+    # Oversized SCHEMA_DICT table split into multiple chunks preserves table headers on every chunk
+    schema_dir = tmp_path / "schema_dict"
+    schema_dir.mkdir(parents=True)
+    cols = "\n".join(
+        f"- field_{i:02d}: 测试字段说明第{i}项包含详细消防战备指标与状态描述" for i in range(1, 35)
+    )
+    (schema_dir / "big_table.md").write_text(
+        "# 字典\n\n## SCHEMA_99 大表测试\n表：特种器材装备明细表 (special_gear)\n"
+        f"数据类型：sandbox\n【字段列表】\n{cols}\n- z_tail_oxygen: 空气呼吸器备用气瓶存量\n",
+        encoding="utf-8",
+    )
+    r_big = LocalHybridRetriever(tmp_path, max_chunk_chars=350, chunk_overlap=40)
+    assert len(r_big.cards) >= 3
+    res = r_big.retrieve_dual_intent("空气呼吸器备用气瓶存量 z_tail_oxygen")
+    assert res["success"] is True
+    assert res["intent"] == "DATA_QUERY"
+    assert any(rec["table_name"] == "special_gear" for rec in res["records"])
+
+
+def test_embedding_batching_query_cache_bm25_fallback_and_concurrent_cache_writes(
+    tmp_path: Path,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    sop_dir = tmp_path / "sop"
+    sop_dir.mkdir(parents=True)
+    sections = "\n\n".join(
+        f"## SOP_{i:02d} 专项处置规范{i}\n第{i}项消防现场处置规范与安全防护措施。"
+        for i in range(1, 7)
+    )
+    (sop_dir / "multi.md").write_text(f"# 规范\n\n{sections}\n", encoding="utf-8")
+
+    # 1. Batching respects embedding_batch_size and retrieve_dual_intent caches query embedding
+    embedder = _StubEmbeddingClient()
+    cache_file = tmp_path / "concurrent_cache.json"
+    r1 = LocalHybridRetriever(
+        tmp_path,
+        llm_client=embedder,
+        embedding_cache_path=cache_file,
+        embedding_model="embed-v1",
+        embedding_batch_size=2,
+    )
+    query = "电瓶车自燃专项处置规范"
+    r1.retrieve_dual_intent(query)
+    card_batches = [c for c in embedder.embed_calls if len(c) > 1 or c != [query]]
+    query_calls = [c for c in embedder.embed_calls if c == [query]]
+    assert all(len(batch) <= 2 for batch in card_batches)
+    assert len(query_calls) == 1  # Dual-intent search must NOT embed the same query twice!
+
+    # 2. Embedding failure gracefully degrades to BM25 instead of crashing
+    class _FailingEmbedder:
+        def embed(self, texts: list[str]) -> list[list[float]] | None:
+            raise RuntimeError("embedding gateway down")
+
+    r_fail = LocalHybridRetriever(tmp_path, llm_client=_FailingEmbedder())
+    hits = r_fail.search("专项处置规范3 安全防护", roles=["SOP"], top_k=2)
+    assert hits and "SOP_03" in hits[0][0].title
+
+    # 3. Concurrent saves from separate retriever instances do not crash or corrupt disk cache
+    def _worker(idx: int) -> None:
+        inst = LocalHybridRetriever(
+            tmp_path,
+            llm_client=_StubEmbeddingClient(),
+            embedding_cache_path=cache_file,
+            embedding_model=f"m_{idx}",
+            embedding_batch_size=3,
+        )
+        inst.search("电瓶车自燃", roles=["SOP"], top_k=1)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(_worker, range(4)))
+
+    import json
+
+    persisted = json.loads(cache_file.read_text(encoding="utf-8"))
+    for idx in range(4):
+        assert any(k.startswith(f"m_{idx}:") for k in persisted["entries"])

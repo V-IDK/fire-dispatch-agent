@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 
@@ -25,7 +26,7 @@ from fire_dispatch_agent.command.agent import CommandAgent
 from fire_dispatch_agent.command.sql_guard import execute_readonly_sql
 from fire_dispatch_agent.config import Settings, get_settings
 from fire_dispatch_agent.intake.pipeline import run_intake_pipeline
-from fire_dispatch_agent.observability import configure_tracer
+from fire_dispatch_agent.observability import build_tracer_from_settings, use_tracer
 from fire_dispatch_agent.storage.repository import StorageRepository
 from fire_dispatch_agent.storage.sandbox import seed_sandbox
 
@@ -65,9 +66,17 @@ def create_app(
     if auto_seed:
         seed_sandbox(resolved_db)
 
-    tracer = configure_tracer(cfg)
+    tracer = build_tracer_from_settings(cfg)
     repo = StorageRepository(resolved_db)
     agent = CommandAgent(settings=cfg, db_path=resolved_db)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            await agent.aclose()
+            agent.close()
 
     app = FastAPI(
         title="Fire Dispatch Agent API",
@@ -76,6 +85,7 @@ def create_app(
             "Unified pure-Python firefighting dispatch intake, verified initial reporting, "
             "and multi-source command Q&A agent bridged by `incident_id`."
         ),
+        lifespan=lifespan,
     )
     app.add_middleware(
         CORSMiddleware,
@@ -84,6 +94,12 @@ def create_app(
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.middleware("http")
+    async def bind_app_tracer(request: Request, call_next: Any) -> Any:
+        with use_tracer(tracer):
+            return await call_next(request)
+
     app.state.settings = cfg
     app.state.db_path = resolved_db
     app.state.tracer = tracer
@@ -107,6 +123,8 @@ def create_app(
                 close=req.close,
                 call_label=req.call_label,
                 settings=cfg,
+                llm_client=agent.llm_client,
+                retriever=agent.retriever,
                 db_path=resolved_db,
             )
         except (ValueError, AdmissionError) as exc:
@@ -208,16 +226,17 @@ def create_app(
     @app.post("/api/chat/stream")
     async def chat_stream(req: ChatRequest) -> StreamingResponse:
         async def event_generator() -> AsyncIterator[str]:
-            try:
-                async for ev in agent.astream_query(
-                    req.query,
-                    incident_id=req.incident_id,
-                    conversation_id=req.conversation_id,
-                    user_id=req.user_id,
-                ):
-                    yield _format_sse(ev.event_type, ev.data)
-            except Exception as exc:  # pragma: no cover - defensive SSE error frame
-                yield _format_sse("error", {"error": True, "message": str(exc)})
+            with use_tracer(tracer):
+                try:
+                    async for ev in agent.astream_query(
+                        req.query,
+                        incident_id=req.incident_id,
+                        conversation_id=req.conversation_id,
+                        user_id=req.user_id,
+                    ):
+                        yield _format_sse(ev.event_type, ev.data)
+                except Exception as exc:  # pragma: no cover - defensive SSE error frame
+                    yield _format_sse("error", {"error": True, "message": str(exc)})
 
         return StreamingResponse(
             event_generator(),

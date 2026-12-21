@@ -14,8 +14,9 @@ import uuid
 from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
-from jsonschema import Draft202012Validator, ValidationError
+from jsonschema import ValidationError
 
+from fire_dispatch_agent.json_utils import StrictValidator, strict_json_loads
 from fire_dispatch_agent.llm.gateway import LLMResponse, StreamChunk
 from fire_dispatch_agent.llm.ledger import CallLedger
 from fire_dispatch_agent.observability import get_tracer
@@ -165,11 +166,13 @@ class OfflineReplayLLMClient:
                 "output_tokens": max(1, len(content) // 4),
                 "total_tokens": max(2, (len(user_text) + len(content)) // 4),
             }
-            if json_schema is not None and parsed is not None:
+            if json_schema is not None:
                 try:
-                    Draft202012Validator(json_schema).validate(parsed)
+                    to_validate = parsed if parsed is not None else strict_json_loads(content)
+                    StrictValidator(json_schema).validate(to_validate)
+                    parsed = to_validate
                     schema_valid = True
-                except ValidationError as exc:
+                except (ValueError, ValidationError) as exc:
                     elapsed = (time.perf_counter() - started) * 1000.0
                     self.ledger.append(
                         request_id=request_id,
@@ -234,10 +237,33 @@ class OfflineReplayLLMClient:
             max_tokens=max_tokens,
             metadata=metadata,
         )
-        data = resp.parsed_json if resp.parsed_json is not None else json.loads(resp.content)
+        data = (
+            resp.parsed_json
+            if resp.parsed_json is not None
+            else strict_json_loads(resp.content)
+        )
         if json_schema is not None:
-            Draft202012Validator(json_schema).validate(data)
+            StrictValidator(json_schema).validate(data)
         return data
+
+    async def acomplete_json(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        stage: str,
+        json_schema: dict[str, Any] | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> Any:
+        return self.complete_json(
+            messages,
+            stage=stage,
+            json_schema=json_schema,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            metadata=metadata,
+        )
 
     def stream_complete(
         self,
@@ -307,6 +333,15 @@ class OfflineReplayLLMClient:
             yield chunk
 
     def embed(self, texts: list[str]) -> list[list[float]] | None:
+        return None
+
+    async def aembed(self, texts: list[str]) -> list[list[float]] | None:
+        return None
+
+    def close(self) -> None:
+        return None
+
+    async def aclose(self) -> None:
         return None
 
     def _resolve_scripted(self, stage: str, metadata: dict[str, Any] | None) -> Any:

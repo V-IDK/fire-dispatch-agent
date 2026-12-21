@@ -289,3 +289,46 @@ def test_api_live_chat_stream_emits_true_token_level_sse_deltas(tmp_path: Path) 
     assert tree["summary"]["tool_call_count"] == 1
 
     assert client.get("/api/traces/does-not-exist").status_code == 404
+
+
+def test_api_isolates_traces_across_apps_and_closes_llm_client_on_lifespan(
+    tmp_path: Path,
+) -> None:
+    db_a = tmp_path / "app_a.sqlite3"
+    db_b = tmp_path / "app_b.sqlite3"
+    app_a = create_app(
+        settings=Settings(_env_file=None, mode="offline", sandbox_db=db_a),
+        db_path=db_a,
+        auto_seed=True,
+    )
+    app_b = create_app(
+        settings=Settings(_env_file=None, mode="offline", sandbox_db=db_b),
+        db_path=db_b,
+        auto_seed=True,
+    )
+
+    closed_flags = {"close": False, "aclose": False}
+    orig_close = app_a.state.agent.llm_client.close
+    orig_aclose = app_a.state.agent.llm_client.aclose
+
+    def _spy_close() -> None:
+        closed_flags["close"] = True
+        orig_close()
+
+    async def _spy_aclose() -> None:
+        closed_flags["aclose"] = True
+        await orig_aclose()
+
+    app_a.state.agent.llm_client.close = _spy_close  # type: ignore[method-assign]
+    app_a.state.agent.llm_client.aclose = _spy_aclose  # type: ignore[method-assign]
+
+    with TestClient(app_a) as client_a, TestClient(app_b) as client_b:
+        resp_a = client_a.post("/api/chat", json={"query": "近三年明湖市火灾警情总体趋势如何？"})
+        assert resp_a.status_code == 200
+        trace_a = resp_a.json()["trace_id"]
+        assert client_a.get(f"/api/traces/{trace_a}").status_code == 200
+        # App B's trace store must NOT be polluted by App A and App B must NOT clobber App A
+        assert client_b.get(f"/api/traces/{trace_a}").status_code == 404
+
+    assert closed_flags["close"] is True
+    assert closed_flags["aclose"] is True

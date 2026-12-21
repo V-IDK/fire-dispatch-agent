@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextvars
 import json
+import re
 import threading
 import time
 import uuid
@@ -24,7 +25,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
-from fire_dispatch_agent.config import Settings
+from fire_dispatch_agent.config import Settings, get_settings
 
 SpanKind = Literal["internal", "server", "llm", "retrieval", "tool", "db"]
 SpanStatus = Literal["ok", "error"]
@@ -35,10 +36,20 @@ _CURRENT_TRACE_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
 _CURRENT_SPAN_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "fda_span_id", default=None
 )
+_ACTIVE_TRACER: contextvars.ContextVar[Tracer | None] = contextvars.ContextVar(
+    "fda_active_tracer", default=None
+)
 
 _SENSITIVE_KEY_TOKENS = ("api_key", "apikey", "authorization", "password", "passwd", "secret")
 _ALLOWED_TOKEN_KEYS = frozenset({"input_tokens", "output_tokens", "total_tokens"})
 _DEFAULT_MAX_ATTR_CHARS = 500
+
+_BEARER_VALUE_RE = re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}")
+_API_KEY_VALUE_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b")
+_QUERY_SECRET_RE = re.compile(
+    r"(?i)\b(api_key|apikey|access_token|refresh_token|password|passwd|secret|token)=([^&\s'\"`]+)"
+)
+_URL_BASIC_AUTH_RE = re.compile(r"(https?://)([^:/@\s]+):([^@\s]+)@")
 
 
 def get_current_trace_id() -> str | None:
@@ -61,15 +72,25 @@ def _is_sensitive_key(key: str) -> bool:
     return leaf in {"token", "access_token", "refresh_token", "bearer"}
 
 
+def _redact_secret_values(text: str) -> str:
+    """Scrub bearer tokens, sk- keys, URL basic auth, and secret query params from strings."""
+    cleaned = _BEARER_VALUE_RE.sub(r"\1[REDACTED]", text)
+    cleaned = _API_KEY_VALUE_RE.sub("[REDACTED_KEY]", cleaned)
+    cleaned = _QUERY_SECRET_RE.sub(r"\1=[REDACTED]", cleaned)
+    cleaned = _URL_BASIC_AUTH_RE.sub(r"\1[REDACTED]@", cleaned)
+    return cleaned
+
+
 def _sanitize_value(value: Any, *, max_chars: int = _DEFAULT_MAX_ATTR_CHARS) -> Any:
     if value is None or isinstance(value, (bool, int, float)):
         return value
     if isinstance(value, str):
-        if len(value) > max_chars:
-            return f"{value[:max_chars]}…(len={len(value)})"
-        return value
+        redacted = _redact_secret_values(value)
+        if len(redacted) > max_chars:
+            return f"{redacted[:max_chars]}…(len={len(redacted)})"
+        return redacted
     if isinstance(value, Path):
-        return str(value)
+        return _redact_secret_values(str(value))
     if isinstance(value, (list, tuple)):
         return [_sanitize_value(v, max_chars=max_chars) for v in list(value)[:30]]
     if isinstance(value, dict):
@@ -81,7 +102,7 @@ def _sanitize_value(value: Any, *, max_chars: int = _DEFAULT_MAX_ATTR_CHARS) -> 
             )
             for k, v in list(value.items())[:30]
         }
-    text = str(value)
+    text = _redact_secret_values(str(value))
     return text if len(text) <= max_chars else f"{text[:max_chars]}…(len={len(text)})"
 
 
@@ -158,8 +179,9 @@ class SpanExporter(Protocol):
 class InMemoryTraceStore:
     """Thread-safe bounded ring buffer grouping spans by `trace_id` with tree assembly."""
 
-    def __init__(self, *, max_traces: int = 200) -> None:
+    def __init__(self, *, max_traces: int = 200, max_spans_per_trace: int = 500) -> None:
         self.max_traces = max(1, max_traces)
+        self.max_spans_per_trace = max(1, max_spans_per_trace)
         self._lock = threading.RLock()
         self._traces: OrderedDict[str, list[SpanRecord]] = OrderedDict()
 
@@ -171,7 +193,8 @@ class InMemoryTraceStore:
                 self._traces[span.trace_id] = spans
             else:
                 self._traces.move_to_end(span.trace_id)
-            spans.append(span)
+            if len(spans) < self.max_spans_per_trace:
+                spans.append(span)
             while len(self._traces) > self.max_traces:
                 self._traces.popitem(last=False)
 
@@ -218,11 +241,14 @@ class JsonlSpanExporter:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path).resolve()
         self._lock = threading.RLock()
+        self._dir_ready = False
 
     def export(self, span: SpanRecord) -> None:
         line = json.dumps(span.to_dict(), ensure_ascii=False, separators=(",", ":"))
         with self._lock:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
+            if not self._dir_ready:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                self._dir_ready = True
             with self.path.open("a", encoding="utf-8") as stream:
                 stream.write(line + "\n")
 
@@ -308,13 +334,25 @@ def build_trace_tree(trace_id: str, spans: list[SpanRecord]) -> dict[str, Any]:
     input_tokens = sum(int(sp.attributes.get("llm.input_tokens") or 0) for sp in llm_spans)
     output_tokens = sum(int(sp.attributes.get("llm.output_tokens") or 0) for sp in llm_spans)
 
+    start_iso = min(sp.start_time for sp in spans)
+    end_iso = max(sp.end_time for sp in spans)
+    duration_ms = root_span["duration_ms"]
+    if len(roots) > 1:
+        try:
+            wall_ms = (
+                datetime.fromisoformat(end_iso) - datetime.fromisoformat(start_iso)
+            ).total_seconds() * 1000.0
+            duration_ms = round(max(wall_ms, max(float(r["duration_ms"]) for r in roots)), 2)
+        except ValueError:
+            duration_ms = max(float(r["duration_ms"]) for r in roots)
+
     summary = {
         "trace_id": trace_id,
         "root_name": root_span["name"],
         "incident_id": incident_id,
-        "start_time": min(sp.start_time for sp in spans),
-        "end_time": max(sp.end_time for sp in spans),
-        "duration_ms": root_span["duration_ms"],
+        "start_time": start_iso,
+        "end_time": end_iso,
+        "duration_ms": duration_ms,
         "status": "error" if error_count > 0 else "ok",
         "span_count": len(spans),
         "llm_call_count": len(llm_spans),
@@ -531,6 +569,18 @@ class Tracer:
             except Exception:  # pragma: no cover - observability must never crash business logic
                 continue
 
+    @staticmethod
+    def _safe_reset_tokens(
+        s_tok: contextvars.Token[str | None],
+        t_tok: contextvars.Token[str | None],
+    ) -> None:
+        """Reset ContextVars safely even when a generator is finalized in another Context."""
+        for var, tok in ((_CURRENT_SPAN_ID, s_tok), (_CURRENT_TRACE_ID, t_tok)):
+            try:
+                var.reset(tok)
+            except ValueError:
+                continue
+
     @contextmanager
     def start_span(
         self,
@@ -564,6 +614,9 @@ class Tracer:
         otel_span = bridge_ctx.__enter__() if bridge_ctx is not None else None
         try:
             yield handle
+        except GeneratorExit:
+            handle.add_event("generator_closed")
+            raise
         except BaseException as exc:
             caught_exc = exc
             handle.record_exception(exc)
@@ -572,15 +625,20 @@ class Tracer:
             elapsed_ms = (time.perf_counter() - started) * 1000.0
             record = handle.finalize(start_iso=start_iso, duration_ms=elapsed_ms)
             if self.otel_bridge is not None:
-                self.otel_bridge.finish_span(otel_span, record, caught_exc)
+                try:
+                    self.otel_bridge.finish_span(otel_span, record, caught_exc)
+                except Exception:  # pragma: no cover
+                    pass
             if bridge_ctx is not None:
-                bridge_ctx.__exit__(
-                    type(caught_exc) if caught_exc else None,
-                    caught_exc,
-                    caught_exc.__traceback__ if caught_exc else None,
-                )
-            _CURRENT_SPAN_ID.reset(s_tok)
-            _CURRENT_TRACE_ID.reset(t_tok)
+                try:
+                    bridge_ctx.__exit__(
+                        type(caught_exc) if caught_exc else None,
+                        caught_exc,
+                        caught_exc.__traceback__ if caught_exc else None,
+                    )
+                except ValueError:
+                    pass
+            self._safe_reset_tokens(s_tok, t_tok)
             self._emit(record)
 
     @asynccontextmanager
@@ -616,6 +674,9 @@ class Tracer:
         otel_span = bridge_ctx.__enter__() if bridge_ctx is not None else None
         try:
             yield handle
+        except GeneratorExit:
+            handle.add_event("generator_closed")
+            raise
         except BaseException as exc:
             caught_exc = exc
             handle.record_exception(exc)
@@ -624,15 +685,20 @@ class Tracer:
             elapsed_ms = (time.perf_counter() - started) * 1000.0
             record = handle.finalize(start_iso=start_iso, duration_ms=elapsed_ms)
             if self.otel_bridge is not None:
-                self.otel_bridge.finish_span(otel_span, record, caught_exc)
+                try:
+                    self.otel_bridge.finish_span(otel_span, record, caught_exc)
+                except Exception:  # pragma: no cover
+                    pass
             if bridge_ctx is not None:
-                bridge_ctx.__exit__(
-                    type(caught_exc) if caught_exc else None,
-                    caught_exc,
-                    caught_exc.__traceback__ if caught_exc else None,
-                )
-            _CURRENT_SPAN_ID.reset(s_tok)
-            _CURRENT_TRACE_ID.reset(t_tok)
+                try:
+                    bridge_ctx.__exit__(
+                        type(caught_exc) if caught_exc else None,
+                        caught_exc,
+                        caught_exc.__traceback__ if caught_exc else None,
+                    )
+                except ValueError:
+                    pass
+            self._safe_reset_tokens(s_tok, t_tok)
             self._emit(record)
 
 
@@ -654,12 +720,28 @@ def build_tracer_from_settings(settings: Settings) -> Tracer:
     )
 
 
+@contextmanager
+def use_tracer(tracer: Tracer) -> Iterator[Tracer]:
+    """Bind a request- or scope-local `Tracer` via `contextvars` without clobbering globals."""
+    token = _ACTIVE_TRACER.set(tracer)
+    try:
+        yield tracer
+    finally:
+        try:
+            _ACTIVE_TRACER.reset(token)
+        except ValueError:
+            pass
+
+
 def get_tracer() -> Tracer:
-    """Return the process-wide default `Tracer` (lazily initialized)."""
+    """Return the active context-scoped or lazily configured default `Tracer`."""
+    scoped = _ACTIVE_TRACER.get()
+    if scoped is not None:
+        return scoped
     global _DEFAULT_TRACER
     with _TRACER_LOCK:
         if _DEFAULT_TRACER is None:
-            _DEFAULT_TRACER = Tracer(enabled=True)
+            _DEFAULT_TRACER = build_tracer_from_settings(get_settings())
         return _DEFAULT_TRACER
 
 

@@ -485,3 +485,247 @@ async def test_astream_complete_streams_token_deltas_asynchronously() -> None:
     assert chunks[-1].response is not None
     assert chunks[-1].response.content == "高新区火灾最多。"
     assert chunks[-1].response.usage["total_tokens"] == 10
+
+
+def test_complete_json_never_appends_trailing_system_rejects_bool_as_int_and_correlates_req_id(
+) -> None:
+    seen_payloads: list[dict[str, Any]] = []
+    call_idx = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_idx
+        call_idx += 1
+        body = json.loads(request.content.decode("utf-8"))
+        seen_payloads.append(body)
+        # Never allow any system message after index 0
+        roles = [m["role"] for m in body["messages"]]
+        assert all(role != "system" for role in roles[1:]), f"Trailing system message: {roles}"
+        if call_idx == 1:
+            return httpx.Response(400, json={"error": {"message": "json_schema not supported"}})
+        if call_idx == 2:
+            # bool `true` must be rejected by StrictValidator for integer field!
+            return httpx.Response(
+                200,
+                json={
+                    "model": "mock-llm",
+                    "choices": [{"message": {"role": "assistant", "content": '{"count": true}'}}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "model": "mock-llm",
+                "choices": [{"message": {"role": "assistant", "content": '{"count": 2}'}}],
+                "usage": {"prompt_tokens": 6, "completion_tokens": 3, "total_tokens": 9},
+            },
+        )
+
+    settings = Settings(
+        _env_file=None,
+        mode="live",
+        llm_base_url="https://mock.local/v1",
+        llm_api_key="mock-key",
+        llm_model="mock-llm",
+        llm_json_repair_retries=1,
+        llm_retry_base_delay=0.0,
+    )
+    ledger = CallLedger()
+    client = OpenAICompatibleClient(
+        settings,
+        ledger=ledger,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    schema = {
+        "type": "object",
+        "properties": {"count": {"type": "integer", "minimum": 0}},
+        "required": ["count"],
+        "additionalProperties": False,
+    }
+    parsed = client.complete_json(
+        [{"role": "system", "content": "你是助手"}, {"role": "user", "content": "给出数量"}],
+        stage="strict_int",
+        json_schema=schema,
+    )
+    assert parsed == {"count": 2}
+    # Non-OpenAI-strict schema (`minimum`) automatically sets strict=False
+    assert seen_payloads[0]["response_format"]["json_schema"]["strict"] is False
+    # All attempts (fallback + schema_failed + repaired success) share ONE logical request_id
+    req_ids = {rec["request_id"] for rec in ledger.records()}
+    assert len(req_ids) == 1
+    assert any(rec["status"] == "schema_failed" for rec in ledger.records())
+
+
+def test_stream_handles_provider_error_premature_eof_missing_index_and_bad_tool_args() -> None:
+    settings = Settings(
+        _env_file=None,
+        mode="live",
+        llm_base_url="https://mock.local/v1",
+        llm_api_key="mock-key",
+        llm_model="stream-m",
+        llm_max_retries=0,
+        llm_retry_base_delay=0.0,
+    )
+
+    # 1. In-stream HTTP 200 error object must raise and log a ledger failure
+    err_sse = b'data: {"error": {"message": "context_length_exceeded"}}\n\n'
+    ledger_err = CallLedger()
+    err_client = OpenAICompatibleClient(
+        settings,
+        ledger=ledger_err,
+        http_client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(
+                    200, headers={"content-type": "text/event-stream"}, content=err_sse
+                )
+            )
+        ),
+    )
+    with pytest.raises(RuntimeError, match="context_length_exceeded"):
+        list(err_client.stream_complete([{"role": "user", "content": "hi"}], stage="s_err"))
+    assert ledger_err.summary()["failure_count"] == 1
+
+    # 2. Premature EOF (no [DONE] and no finish_reason) must raise RemoteProtocolError
+    trunc_sse = b'data: {"choices": [{"delta": {"content": "half"}}]}\n'
+    ledger_eof = CallLedger()
+    eof_client = OpenAICompatibleClient(
+        settings,
+        ledger=ledger_eof,
+        http_client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(
+                    200, headers={"content-type": "text/event-stream"}, content=trunc_sse
+                )
+            )
+        ),
+    )
+    with pytest.raises(httpx.RemoteProtocolError, match="Incomplete SSE stream"):
+        list(eof_client.stream_complete([{"role": "user", "content": "hi"}], stage="s_eof"))
+    assert ledger_eof.summary()["failure_count"] == 1
+
+    # 3. Missing tool_call index merges deltas, and malformed arguments degrade to _parse_error
+    bad_args_frames = [
+        {
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            {"id": "tc_bad", "function": {"name": "execute_", "arguments": '{"a":'}}
+                        ]
+                    }
+                }
+            ]
+        },
+        {
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [{"function": {"name": "sql", "arguments": "broken}"}}]
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ]
+        },
+    ]
+    bad_sse = "\n".join(
+        f"data: {json.dumps(f, ensure_ascii=False)}" for f in bad_args_frames
+    ).encode("utf-8")
+    ok_client = OpenAICompatibleClient(
+        settings,
+        http_client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(
+                    200, headers={"content-type": "text/event-stream"}, content=bad_sse
+                )
+            )
+        ),
+    )
+    chunks = list(ok_client.stream_complete([{"role": "user", "content": "hi"}], stage="s_tool"))
+    final = chunks[-1].response
+    assert final is not None
+    assert len(final.tool_calls) == 1
+    assert final.tool_calls[0].name == "execute_sql"
+    assert "_parse_error" in final.tool_calls[0].arguments
+
+
+def test_call_ledger_bounds_memory_and_skips_corrupt_jsonl_lines(tmp_path: Path) -> None:
+    ledger_path = tmp_path / "corrupt.jsonl"
+    ledger = CallLedger(ledger_path, max_memory_records=2)
+    for i in range(4):
+        ledger.append(
+            request_id=f"REQ_{i}",
+            attempt_id=f"ATT_{i}",
+            stage="s",
+            model="m",
+            status="success",
+            latency_ms=1.0,
+            usage={"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+        )
+    # Append a corrupted partial line as if process crashed mid-write
+    with ledger_path.open("a", encoding="utf-8") as stream:
+        stream.write('{"broken": tru\n')
+
+    reloaded = CallLedger(ledger_path, max_memory_records=2)
+    assert len(reloaded.records()) == 2
+    summary = reloaded.summary()
+    assert summary["attempt_count"] == 4
+    assert summary["total_tokens"] == 60
+    assert summary["corrupt_lines_skipped"] == 1
+
+
+@pytest.mark.asyncio
+async def test_acomplete_json_and_aembed_work_asynchronously() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/embeddings"):
+            return httpx.Response(200, json={"data": [{"index": 0, "embedding": [0.5, 0.5]}]})
+        return httpx.Response(
+            200,
+            json={
+                "model": "async-llm",
+                "choices": [{"message": {"role": "assistant", "content": '{"ok": true}'}}],
+                "usage": {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6},
+            },
+        )
+
+    settings = Settings(
+        _env_file=None,
+        mode="live",
+        llm_base_url="https://mock.local/v1",
+        llm_api_key="mock-key",
+        llm_model="async-llm",
+        embedding_base_url="https://mock.local/v1",
+        embedding_model="embed-m",
+        llm_retry_base_delay=0.0,
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as ahttp:
+        client = OpenAICompatibleClient(settings, async_http_client=ahttp)
+        schema = {
+            "type": "object",
+            "properties": {"ok": {"type": "boolean"}},
+            "required": ["ok"],
+            "additionalProperties": False,
+        }
+        parsed = await client.acomplete_json(
+            [{"role": "user", "content": "hi"}],
+            stage="async_json",
+            json_schema=schema,
+        )
+        vecs = await client.aembed(["hello"])
+    assert parsed == {"ok": True}
+    assert vecs == [[0.5, 0.5]]
+
+
+def test_offline_replay_validates_raw_string_scripted_response_and_rejects_bool_int() -> None:
+    from jsonschema import ValidationError
+
+    schema = {
+        "type": "object",
+        "properties": {"count": {"type": "integer"}},
+        "required": ["count"],
+        "additionalProperties": False,
+    }
+    client = OfflineReplayLLMClient(scripted_responses={"raw_bad": '{"count": true}'})
+    with pytest.raises(ValidationError):
+        client.complete([{"role": "user", "content": "x"}], stage="raw_bad", json_schema=schema)
+    assert client.ledger.records()[-1]["status"] == "schema_failed"
+    assert client.ledger.records()[-1]["schema_valid"] is False
