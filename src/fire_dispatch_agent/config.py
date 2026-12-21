@@ -62,6 +62,13 @@ class Settings(BaseSettings):
     embedding_base_url: str = Field(default="")
     embedding_api_key: str = Field(default="")
     embedding_model: str = Field(default="")
+    embedding_cache_path: Path | None = Field(
+        default=None,
+        description=(
+            "Optional JSON file path for persisting card embeddings across restarts "
+            "(e.g. ./runs/embedding_cache.json)."
+        ),
+    )
 
     # Workspace & artifact paths
     project_root: Path = Field(default_factory=detect_project_root)
@@ -82,6 +89,27 @@ class Settings(BaseSettings):
     memory_max_turns: int = Field(default=5, ge=1, le=50)
     router_min_similarity: float = Field(default=0.45, ge=0.0, le=1.0)
     group_chat_max_messages: int = Field(default=200, ge=1, le=1000)
+
+    # Cross-cutting observability & span tracing
+    trace_enabled: bool = Field(
+        default=True,
+        description="Enable in-process span tracing across intake, admission, RAG, LLM & tools.",
+    )
+    trace_path: Path | None = Field(
+        default=None,
+        description=(
+            "Optional JSONL file path for persisting finished spans (e.g. ./runs/traces.jsonl)."
+        ),
+    )
+    trace_otel_enabled: bool = Field(
+        default=False,
+        description="Bridge spans to OpenTelemetry if `fire-dispatch-agent[otel]` is installed.",
+    )
+    trace_max_traces: int = Field(default=200, ge=10, le=5000)
+    trace_capture_content: bool = Field(
+        default=False,
+        description="Capture truncated query/answer/prompt previews in span attributes.",
+    )
 
     @field_validator("llm_base_url", "embedding_base_url", mode="before")
     @classmethod
@@ -121,6 +149,18 @@ class Settings(BaseSettings):
         if self.llm_ledger_path is None:
             return None
         return self.resolve_path(self.llm_ledger_path)
+
+    @property
+    def resolved_embedding_cache_path(self) -> Path | None:
+        if self.embedding_cache_path is None:
+            return None
+        return self.resolve_path(self.embedding_cache_path)
+
+    @property
+    def resolved_trace_path(self) -> Path | None:
+        if self.trace_path is None:
+            return None
+        return self.resolve_path(self.trace_path)
 
     @property
     def is_offline(self) -> bool:

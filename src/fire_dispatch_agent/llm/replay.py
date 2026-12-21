@@ -18,6 +18,7 @@ from jsonschema import Draft202012Validator, ValidationError
 
 from fire_dispatch_agent.llm.gateway import LLMResponse, StreamChunk
 from fire_dispatch_agent.llm.ledger import CallLedger
+from fire_dispatch_agent.observability import get_tracer
 
 _CHINESE_NUMS = {
     "零": 0,
@@ -115,79 +116,104 @@ class OfflineReplayLLMClient:
         max_tokens: int | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> LLMResponse:
-        started = time.perf_counter()
-        request_id = f"REQ_{uuid.uuid4().hex[:12]}"
-        attempt_id = f"ATT_{uuid.uuid4().hex[:12]}"
-        user_text = next(
-            (str(m.get("content") or "") for m in reversed(messages) if m.get("role") == "user"),
-            "",
-        )
+        with get_tracer().start_span(
+            "llm.complete",
+            kind="llm",
+            attributes={
+                "llm.mode": "offline",
+                "llm.stage": stage,
+                "llm.model": self.model_name,
+                "llm.has_schema": json_schema is not None,
+                "llm.message_count": len(messages),
+            },
+        ) as span:
+            started = time.perf_counter()
+            request_id = f"REQ_{uuid.uuid4().hex[:12]}"
+            attempt_id = f"ATT_{uuid.uuid4().hex[:12]}"
+            user_text = next(
+                (
+                    str(m.get("content") or "")
+                    for m in reversed(messages)
+                    if m.get("role") == "user"
+                ),
+                "",
+            )
 
-        payload = self._resolve_scripted(stage, metadata)
-        if payload is None:
-            if stage == "speaker_roles":
-                payload = self._replay_speaker_roles(user_text)
-            elif stage == "knowledge_plan":
-                payload = self._replay_knowledge_plan(user_text)
-            elif stage == "extraction":
-                payload = self._replay_extraction(user_text)
-            elif stage == "initial_report_route":
-                payload = self._replay_initial_report_route(user_text)
+            payload = self._resolve_scripted(stage, metadata)
+            if payload is None:
+                if stage == "speaker_roles":
+                    payload = self._replay_speaker_roles(user_text)
+                elif stage == "knowledge_plan":
+                    payload = self._replay_knowledge_plan(user_text)
+                elif stage == "extraction":
+                    payload = self._replay_extraction(user_text)
+                elif stage == "initial_report_route":
+                    payload = self._replay_initial_report_route(user_text)
+                else:
+                    payload = {"message": "offline replay response", "stage": stage}
+
+            if isinstance(payload, (dict, list)):
+                content = json.dumps(payload, ensure_ascii=False)
+                parsed = payload
             else:
-                payload = {"message": "offline replay response", "stage": stage}
+                content = str(payload)
+                parsed = None
 
-        if isinstance(payload, (dict, list)):
-            content = json.dumps(payload, ensure_ascii=False)
-            parsed = payload
-        else:
-            content = str(payload)
-            parsed = None
+            schema_valid: bool | None = None
+            usage = {
+                "input_tokens": max(1, len(user_text) // 4),
+                "output_tokens": max(1, len(content) // 4),
+                "total_tokens": max(2, (len(user_text) + len(content)) // 4),
+            }
+            if json_schema is not None and parsed is not None:
+                try:
+                    Draft202012Validator(json_schema).validate(parsed)
+                    schema_valid = True
+                except ValidationError as exc:
+                    elapsed = (time.perf_counter() - started) * 1000.0
+                    self.ledger.append(
+                        request_id=request_id,
+                        attempt_id=attempt_id,
+                        stage=stage,
+                        model=self.model_name,
+                        status="schema_failed",
+                        latency_ms=elapsed,
+                        schema_valid=False,
+                        usage=usage,
+                        error_type=type(exc).__name__,
+                        metadata=metadata,
+                    )
+                    span.set_attribute("llm.schema_valid", False)
+                    raise
 
-        schema_valid: bool | None = None
-        usage = {
-            "input_tokens": max(1, len(user_text) // 4),
-            "output_tokens": max(1, len(content) // 4),
-            "total_tokens": max(2, (len(user_text) + len(content)) // 4),
-        }
-        if json_schema is not None and parsed is not None:
-            try:
-                Draft202012Validator(json_schema).validate(parsed)
-                schema_valid = True
-            except ValidationError as exc:
-                elapsed = (time.perf_counter() - started) * 1000.0
-                self.ledger.append(
-                    request_id=request_id,
-                    attempt_id=attempt_id,
-                    stage=stage,
-                    model=self.model_name,
-                    status="schema_failed",
-                    latency_ms=elapsed,
-                    schema_valid=False,
-                    usage=usage,
-                    error_type=type(exc).__name__,
-                    metadata=metadata,
-                )
-                raise
-
-        elapsed = (time.perf_counter() - started) * 1000.0
-        self.ledger.append(
-            request_id=request_id,
-            attempt_id=attempt_id,
-            stage=stage,
-            model=self.model_name,
-            status="success",
-            latency_ms=elapsed,
-            schema_valid=schema_valid,
-            usage=usage,
-            metadata=metadata,
-        )
-        return LLMResponse(
-            content=content,
-            parsed_json=parsed,
-            usage=usage,
-            model=self.model_name,
-            latency_ms=elapsed,
-        )
+            elapsed = (time.perf_counter() - started) * 1000.0
+            self.ledger.append(
+                request_id=request_id,
+                attempt_id=attempt_id,
+                stage=stage,
+                model=self.model_name,
+                status="success",
+                latency_ms=elapsed,
+                schema_valid=schema_valid,
+                usage=usage,
+                metadata=metadata,
+            )
+            span.set_attributes(
+                {
+                    "llm.schema_valid": schema_valid,
+                    "llm.input_tokens": usage["input_tokens"],
+                    "llm.output_tokens": usage["output_tokens"],
+                    "llm.total_tokens": usage["total_tokens"],
+                }
+            )
+            span.set_content_attribute("llm.response_preview", content)
+            return LLMResponse(
+                content=content,
+                parsed_json=parsed,
+                usage=usage,
+                model=self.model_name,
+                latency_ms=elapsed,
+            )
 
     def complete_json(
         self,

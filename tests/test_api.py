@@ -273,3 +273,19 @@ def test_api_live_chat_stream_emits_true_token_level_sse_deltas(tmp_path: Path) 
     complete_data = events[-1][1]
     assert len(complete_data["result_sets"]) == 1
     assert complete_data["result_sets"][0]["record_count"] == 6
+    trace_id = complete_data["trace_id"]
+    assert trace_id
+
+    # Inspect trace tree via /api/traces endpoints
+    traces_list = client.get("/api/traces").json()
+    assert traces_list["count"] >= 1
+    assert any(t["trace_id"] == trace_id for t in traces_list["traces"])
+
+    trace_detail = client.get(f"/api/traces/{trace_id}")
+    assert trace_detail.status_code == 200
+    tree = trace_detail.json()
+    assert tree["summary"]["root_name"] == "command.query"
+    assert tree["summary"]["llm_call_count"] == 2
+    assert tree["summary"]["tool_call_count"] == 1
+
+    assert client.get("/api/traces/does-not-exist").status_code == 404

@@ -53,6 +53,10 @@ asr = [
   "faster-whisper>=1.0.0",
   "sherpa-onnx>=1.10.0",
 ]
+otel = [
+  "opentelemetry-api>=1.27.0",
+  "opentelemetry-sdk>=1.27.0",
+]
 dev = [
   "pytest>=8.3.0",
   "pytest-asyncio>=0.24.0",

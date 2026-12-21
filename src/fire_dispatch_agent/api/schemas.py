@@ -33,6 +33,7 @@ class IntakeResponse(BaseModel):
     incident_id: str
     call_id: str
     run_id: str | None = None
+    trace_id: str | None = None
     status: str
     reused_closed: bool = False
     handoff_status: str | None = None
@@ -72,6 +73,7 @@ class ChatResponse(BaseModel):
     charts: list[dict[str, Any]] = Field(default_factory=list)
     group_messages: dict[str, Any] | None = None
     upstream_context: dict[str, Any] | None = None
+    trace_id: str | None = None
 
 
 class ConversationDeleteResponse(BaseModel):

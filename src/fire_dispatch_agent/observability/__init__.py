@@ -1,0 +1,43 @@
+"""Cross-cutting span tracing & observability package for Fire Dispatch Agent."""
+
+from fire_dispatch_agent.observability.tracer import (
+    InMemoryTraceStore,
+    JsonlSpanExporter,
+    OpenTelemetryBridge,
+    SpanEvent,
+    SpanExporter,
+    SpanHandle,
+    SpanKind,
+    SpanRecord,
+    SpanStatus,
+    Tracer,
+    build_tracer_from_settings,
+    configure_tracer,
+    get_current_span_id,
+    get_current_trace_id,
+    get_tracer,
+    load_jsonl_spans,
+    reset_tracer,
+    sanitize_attributes,
+)
+
+__all__ = [
+    "InMemoryTraceStore",
+    "JsonlSpanExporter",
+    "OpenTelemetryBridge",
+    "SpanEvent",
+    "SpanExporter",
+    "SpanHandle",
+    "SpanKind",
+    "SpanRecord",
+    "SpanStatus",
+    "Tracer",
+    "build_tracer_from_settings",
+    "configure_tracer",
+    "get_current_span_id",
+    "get_current_trace_id",
+    "get_tracer",
+    "load_jsonl_spans",
+    "reset_tracer",
+    "sanitize_attributes",
+]

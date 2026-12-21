@@ -89,5 +89,5 @@
 
 ## Future Backlog (Out of Scope for v0.1)
 - Optional local ASR (`faster-whisper`) + speaker diarization (`sherpa-onnx`) runtime plugin
-- OpenTelemetry span tracing across intake, admission, and ReAct tool calls
+- [x] Cross-cutting span tracing (`observability/`) across intake, admission, RAG, LLM, and ReAct tool calls (with JSONL export, `/api/traces` inspection, and optional OpenTelemetry bridge)
 - Optional frontend web UI consuming `/api/chat/stream`

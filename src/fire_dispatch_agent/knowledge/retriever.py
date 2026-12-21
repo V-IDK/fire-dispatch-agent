@@ -1,4 +1,4 @@
-"""Pure-Python local hybrid retriever (BM25/lexical + optional embeddings + rule_id dedup)."""
+"""Pure-Python local hybrid retriever (dual BM25 + vector recall, disk cache & smart chunking)."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import re
+import threading
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,6 +14,7 @@ from typing import Any
 
 from fire_dispatch_agent.config import detect_project_root
 from fire_dispatch_agent.llm.gateway import LLMClient
+from fire_dispatch_agent.observability import get_tracer
 
 VALID_ROLES = ("SCENE", "ALIAS", "WRITING", "CASE", "SOP", "SCHEMA_DICT")
 UPSTREAM_ROLES = ("SCENE", "ALIAS", "WRITING", "CASE")
@@ -82,27 +84,94 @@ DOC_HINTS = (
     "要点",
 )
 
+# High-frequency Chinese function chars dropped from unigrams (bigrams still preserved)
+_ZH_STOPWORDS = frozenset("的了是在有和与及也就都而或这那把被让对将之个为以于吗呢啊吧呀嘛")
+
 _TABLE_DICT_MARK = re.compile(r"【字段列表】|数据类型\s*[:：]|表\s*[:：].*?\(\w+\)")
 _TABLE_PATTERN = re.compile(r"表[：:]\s*([^\n(（]+?)\s*[（(]\s*([A-Za-z0-9_]+)\s*[)）]")
 _DATA_TYPE_PATTERN = re.compile(r"数据类型\s*\*{0,2}\s*[：:]\s*([A-Za-z0-9_\-]+)")
 _TOKEN_WORD_RE = re.compile(r"[a-z0-9_]+|[\u4e00-\u9fff]+")
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？；.!?\n])")
 
 
 def tokenize(text: str) -> list[str]:
-    """Tokenize Chinese + English text into words and Chinese character unigrams/bigrams."""
+    """Tokenize Chinese + English text into words, Chinese bigrams, and non-stop unigrams."""
     tokens: list[str] = []
+    fallback: list[str] = []
     for chunk in _TOKEN_WORD_RE.findall(text.lower()):
         if chunk[0].isascii():
             tokens.append(chunk)
         else:
+            fallback.extend(chunk)
             if len(chunk) == 1:
-                tokens.append(chunk)
+                if chunk not in _ZH_STOPWORDS:
+                    tokens.append(chunk)
             else:
-                # Include bigrams (high precision) and unigrams (recall on short terms)
+                # Bigrams for precision; filtered unigrams for recall without stopword noise
                 for idx in range(len(chunk) - 1):
                     tokens.append(chunk[idx : idx + 2])
-                tokens.extend(chunk)
-    return tokens
+                tokens.extend(ch for ch in chunk if ch not in _ZH_STOPWORDS)
+    return tokens or fallback
+
+
+def _split_long_section(
+    title: str,
+    content: str,
+    *,
+    max_chunk_chars: int,
+    chunk_overlap: int,
+) -> list[tuple[str, str]]:
+    """Split an oversized Markdown section along paragraph/sentence boundaries with overlap."""
+    if max_chunk_chars <= 0 or len(content) <= max_chunk_chars:
+        return [(title, content)]
+
+    lines = content.splitlines()
+    header = lines[0] if lines and lines[0].startswith("## ") else f"## {title}"
+    body = "\n".join(lines[1:]).strip() if (lines and lines[0].startswith("## ")) else content
+    if not body:
+        return [(title, content)]
+
+    prefix = f"{header}\n"
+    budget = max(120, max_chunk_chars - len(prefix))
+    overlap = max(0, min(chunk_overlap, budget // 3))
+
+    # Build atomic units by paragraphs first, then sentences if a paragraph exceeds budget
+    units: list[str] = []
+    for para in re.split(r"\n{2,}", body):
+        para = para.strip()
+        if not para:
+            continue
+        if len(para) <= budget:
+            units.append(para)
+        else:
+            sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(para) if s.strip()]
+            for sent in sentences:
+                if len(sent) <= budget:
+                    units.append(sent)
+                else:
+                    step = max(1, budget - overlap)
+                    for pos in range(0, len(sent), step):
+                        units.append(sent[pos : pos + budget])
+
+    chunks: list[str] = []
+    current = ""
+    for unit in units:
+        sep = "\n" if current else ""
+        if current and len(current) + len(sep) + len(unit) > budget:
+            chunks.append(current)
+            tail = current[-overlap:].strip() if overlap > 0 else ""
+            current = f"{tail}\n{unit}".strip() if tail else unit
+        else:
+            current = f"{current}{sep}{unit}" if current else unit
+    if current:
+        chunks.append(current)
+
+    if len(chunks) <= 1:
+        return [(title, f"{prefix}{chunks[0]}" if chunks else content)]
+    return [
+        (f"{title} ({idx}/{len(chunks)})", f"{prefix}{chunk}")
+        for idx, chunk in enumerate(chunks, 1)
+    ]
 
 
 def compute_rule_id(
@@ -198,13 +267,17 @@ def _cosine(a: list[float], b: list[float]) -> float:
 
 
 class LocalHybridRetriever:
-    """Pure-Python hybrid retriever (BM25 lexical + optional OpenAI-compatible embeddings)."""
+    """Pure-Python hybrid retriever with dual BM25 + semantic recall and disk vector cache."""
 
     def __init__(
         self,
         knowledge_dir: Path | None = None,
         *,
         llm_client: LLMClient | None = None,
+        embedding_cache_path: str | Path | None = None,
+        embedding_model: str = "",
+        max_chunk_chars: int = 1000,
+        chunk_overlap: int = 150,
     ) -> None:
         self.knowledge_dir = (
             Path(knowledge_dir).resolve()
@@ -212,15 +285,55 @@ class LocalHybridRetriever:
             else (detect_project_root() / "data" / "knowledge").resolve()
         )
         self.llm_client = llm_client
+        self.embedding_cache_path = (
+            Path(embedding_cache_path).resolve() if embedding_cache_path is not None else None
+        )
+        self.embedding_model = embedding_model.strip() or "default"
+        self.max_chunk_chars = max_chunk_chars
+        self.chunk_overlap = chunk_overlap
         self.cards: list[KnowledgeCard] = []
         self._doc_freqs: dict[str, Counter[str]] = {}
         self._avg_len: dict[str, float] = {}
         self._embeddings: dict[str, list[float]] = {}
+        self._cache_lock = threading.RLock()
         self.reload()
+
+    def _cache_key(self, card: KnowledgeCard) -> str:
+        return f"{self.embedding_model}:{card.content_hash}"
+
+    def _load_embedding_cache(self) -> None:
+        if self.embedding_cache_path is None or not self.embedding_cache_path.is_file():
+            return
+        try:
+            raw = json.loads(self.embedding_cache_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        entries = raw.get("entries") if isinstance(raw, dict) else None
+        if not isinstance(entries, dict):
+            return
+        with self._cache_lock:
+            for key, vec in entries.items():
+                if isinstance(key, str) and isinstance(vec, list) and vec:
+                    self._embeddings[key] = [float(v) for v in vec]
+
+    def _save_embedding_cache(self) -> None:
+        if self.embedding_cache_path is None:
+            return
+        self.embedding_cache_path.parent.mkdir(parents=True, exist_ok=True)
+        with self._cache_lock:
+            payload = {"version": 1, "entries": dict(self._embeddings)}
+        tmp_path = self.embedding_cache_path.with_suffix(self.embedding_cache_path.suffix + ".tmp")
+        tmp_path.write_text(
+            json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+            encoding="utf-8",
+        )
+        tmp_path.replace(self.embedding_cache_path)
 
     def reload(self) -> None:
         self.cards = []
-        self._embeddings.clear()
+        with self._cache_lock:
+            self._embeddings.clear()
+        self._load_embedding_cache()
         if not self.knowledge_dir.is_dir():
             return
         for role in VALID_ROLES:
@@ -234,24 +347,52 @@ class LocalHybridRetriever:
     def _load_markdown_file(self, role: str, file_path: Path) -> None:
         text = file_path.read_text(encoding="utf-8")
         doc_id = file_path.stem
+        doc_heading = doc_id
+        preamble_lines: list[str] = []
         sections: list[tuple[str, str]] = []
-        current_title = doc_id
+        current_title: str | None = None
         current_lines: list[str] = []
+
         for line in text.splitlines():
+            if line.startswith("# ") and current_title is None and doc_heading == doc_id:
+                doc_heading = line[2:].strip() or doc_id
+                continue
             if line.startswith("## "):
-                if current_lines and current_title != doc_id:
+                if current_title is not None and current_lines:
                     sections.append((current_title, "\n".join(current_lines).strip()))
                 current_title = line[3:].strip()
                 current_lines = [line]
-            elif current_title != doc_id:
+            elif current_title is not None:
                 current_lines.append(line)
-        if current_lines and current_title != doc_id:
+            else:
+                preamble_lines.append(line)
+
+        if current_title is not None and current_lines:
             sections.append((current_title, "\n".join(current_lines).strip()))
 
-        if not sections and text.strip():
-            sections = [(doc_id, text.strip())]
+        # Preserve substantive preamble text above the first `## ` (skip boilerplate `>` notes)
+        if sections:
+            substantive_preamble = [
+                ln for ln in preamble_lines if ln.strip() and not ln.lstrip().startswith(">")
+            ]
+            preamble_body = "\n".join(substantive_preamble).strip()
+            if len(preamble_body) >= 20:
+                sections.insert(0, (doc_heading, f"## {doc_heading}\n{preamble_body}"))
+        elif text.strip():
+            sections = [(doc_heading, text.strip())]
 
-        for idx, (title, content) in enumerate(sections, 1):
+        chunked_sections: list[tuple[str, str]] = []
+        for sec_title, sec_content in sections:
+            chunked_sections.extend(
+                _split_long_section(
+                    sec_title,
+                    sec_content,
+                    max_chunk_chars=self.max_chunk_chars,
+                    chunk_overlap=self.chunk_overlap,
+                )
+            )
+
+        for idx, (title, content) in enumerate(chunked_sections, 1):
             if not content:
                 continue
             seg_id = f"seg_{idx:03d}"
@@ -301,7 +442,7 @@ class LocalHybridRetriever:
         top_k: int = 5,
         min_score: float = 0.0,
     ) -> list[tuple[KnowledgeCard, float]]:
-        """Search cards by BM25 lexical score (optionally fused 0.7/0.3 with embeddings)."""
+        """Dual-path retrieval: BM25 lexical + full-pool semantic vector union fusion."""
         query_tokens = tokenize(query)
         if not query_tokens:
             return []
@@ -310,11 +451,14 @@ class LocalHybridRetriever:
         if not pool:
             return []
 
+        pool_by_id = {card.rule_id: card for card in pool}
+        role_counts = Counter(c.role for c in self.cards)
+
+        # Path 1: BM25 lexical scoring over the target role pool
         k1, b = 1.5, 0.75
-        lexical_raw: list[tuple[KnowledgeCard, float]] = []
+        lexical_raw: dict[str, float] = {}
         for card in pool:
-            role_cards = [c for c in self.cards if c.role == card.role]
-            n_docs = max(1, len(role_cards))
+            n_docs = max(1, role_counts[card.role])
             df = self._doc_freqs.get(card.role, Counter())
             avg_len = self._avg_len.get(card.role, 1.0)
             tf = Counter(card.tokens)
@@ -328,51 +472,60 @@ class LocalHybridRetriever:
                 denom = freq + k1 * (1.0 - b + b * (doc_len / max(1.0, avg_len)))
                 score += idf * (freq * (k1 + 1.0)) / denom
             if score > 0.0:
-                lexical_raw.append((card, score))
+                lexical_raw[card.rule_id] = score
 
-        if not lexical_raw:
+        lexical_norm: dict[str, float] = {}
+        if lexical_raw:
+            max_lex = max(lexical_raw.values()) or 1.0
+            for rid, raw in lexical_raw.items():
+                lexical_norm[rid] = min(1.0, (raw / (raw + 3.0)) * 0.6 + (raw / max_lex) * 0.4)
+
+        # Path 2: Independent full-pool semantic vector recall (when embeddings are enabled)
+        vec_scores: dict[str, float] = {}
+        if self.llm_client is not None:
+            vec_scores = self._vector_scores(query, pool)
+
+        candidate_ids = set(lexical_norm) | {rid for rid, s in vec_scores.items() if s > 0.0}
+        if not candidate_ids:
             return []
 
-        max_lex = max(s for _, s in lexical_raw) or 1.0
-        # Normalize lexical score smoothly to (0, 1] using saturation + relative scaling
-        normalized: dict[str, tuple[KnowledgeCard, float]] = {}
-        for card, raw in lexical_raw:
-            norm = min(1.0, (raw / (raw + 3.0)) * 0.6 + (raw / max_lex) * 0.4)
-            normalized[card.rule_id] = (card, norm)
+        fused: list[tuple[KnowledgeCard, float]] = []
+        if vec_scores:
+            for rid in candidate_ids:
+                lscore = lexical_norm.get(rid, 0.0)
+                vscore = max(0.0, min(1.0, vec_scores.get(rid, 0.0)))
+                fused.append((pool_by_id[rid], 0.7 * vscore + 0.3 * lscore))
+        else:
+            for rid, lscore in lexical_norm.items():
+                fused.append((pool_by_id[rid], lscore))
 
-        # Optional vector hybrid fusion (0.7 vector + 0.3 lexical) in live embedding mode
-        if self.llm_client is not None:
-            vec_scores = self._vector_scores(
-                query, [c for c, _ in lexical_raw[: max(top_k * 2, 10)]]
-            )
-            if vec_scores:
-                for rid, vscore in vec_scores.items():
-                    if rid in normalized:
-                        card, lscore = normalized[rid]
-                        normalized[rid] = (card, 0.7 * max(0.0, vscore) + 0.3 * lscore)
-
-        ranked = sorted(normalized.values(), key=lambda pair: (-pair[1], pair[0].rule_id))
+        ranked = sorted(fused, key=lambda pair: (-pair[1], pair[0].rule_id))
         return [(c, round(s, 4)) for c, s in ranked if s >= min_score][:top_k]
 
     def _vector_scores(self, query: str, cards: list[KnowledgeCard]) -> dict[str, float]:
         if self.llm_client is None or not cards:
             return {}
-        missing = [c for c in cards if c.rule_id not in self._embeddings]
+        with self._cache_lock:
+            missing = [c for c in cards if self._cache_key(c) not in self._embeddings]
         if missing:
-            vectors = self.llm_client.embed([c.content[:1500] for c in missing])
+            vectors = self.llm_client.embed([c.content for c in missing])
             if vectors is None:
                 return {}
-            for card, vec in zip(missing, vectors, strict=False):
-                self._embeddings[card.rule_id] = vec
+            with self._cache_lock:
+                for card, vec in zip(missing, vectors, strict=False):
+                    self._embeddings[self._cache_key(card)] = vec
+            self._save_embedding_cache()
+
         q_vecs = self.llm_client.embed([query])
         if not q_vecs:
             return {}
         q_vec = q_vecs[0]
-        return {
-            c.rule_id: _cosine(q_vec, self._embeddings[c.rule_id])
-            for c in cards
-            if c.rule_id in self._embeddings
-        }
+        with self._cache_lock:
+            return {
+                c.rule_id: _cosine(q_vec, self._embeddings[self._cache_key(c)])
+                for c in cards
+                if self._cache_key(c) in self._embeddings
+            }
 
     def execute_plan(
         self,
@@ -381,12 +534,20 @@ class LocalHybridRetriever:
         top_k: int = 5,
     ) -> dict[str, Any]:
         """Validate & execute a multi-role upstream knowledge query plan and dedup fragments."""
-        validated = validate_knowledge_queries(plan, allowed_roles=UPSTREAM_ROLES)
-        collected: list[KnowledgeCard] = []
-        for req in validated:
-            hits = self.search(req["query"], roles=[req["role"]], top_k=top_k)
-            collected.extend(card for card, _ in hits)
-        return merge_knowledge_cards(collected)
+        with get_tracer().start_span(
+            "knowledge.execute_plan",
+            kind="retrieval",
+            attributes={"kb.top_k": top_k},
+        ) as span:
+            validated = validate_knowledge_queries(plan, allowed_roles=UPSTREAM_ROLES)
+            span.set_attribute("kb.query_count", len(validated))
+            collected: list[KnowledgeCard] = []
+            for req in validated:
+                hits = self.search(req["query"], roles=[req["role"]], top_k=top_k)
+                collected.extend(card for card, _ in hits)
+            merged = merge_knowledge_cards(collected)
+            span.set_attribute("kb.rule_count", len(merged["policy_rules"]))
+            return merged
 
     def retrieve_dual_intent(
         self,
@@ -397,56 +558,76 @@ class LocalHybridRetriever:
         doc_min_score: float = 0.35,
     ) -> dict[str, Any]:
         """Retrieve both schema-dict (DATA_QUERY) and SOP/writing docs (DOC_QA) with intent."""
-        data_hits = self.search(query, roles=["SCHEMA_DICT"], top_k=top_k, min_score=data_min_score)
-        doc_hits = self.search(
-            query,
-            roles=["SOP", "WRITING", "SCENE", "CASE"],
-            top_k=top_k,
-            min_score=doc_min_score,
-        )
+        with get_tracer().start_span(
+            "knowledge.retrieve_dual_intent",
+            kind="retrieval",
+            attributes={"kb.top_k": top_k},
+        ) as span:
+            span.set_content_attribute("kb.query", query)
+            data_hits = self.search(
+                query, roles=["SCHEMA_DICT"], top_k=top_k, min_score=data_min_score
+            )
+            doc_hits = self.search(
+                query,
+                roles=["SOP", "WRITING", "SCENE", "CASE"],
+                top_k=top_k,
+                min_score=doc_min_score,
+            )
 
-        records: list[dict[str, Any]] = []
-        for card, score in data_hits:
-            if not _TABLE_DICT_MARK.search(card.content):
-                continue
-            table_match = _TABLE_PATTERN.search(card.content)
-            db_match = _DATA_TYPE_PATTERN.search(card.content)
-            if table_match:
-                records.append(
-                    {
-                        "database": db_match.group(1).strip() if db_match else "sandbox",
-                        "table_name": table_match.group(2).strip(),
-                        "table_comment": table_match.group(1).strip(),
-                        "content": card.content,
-                        "score": score,
-                    }
-                )
+            records: list[dict[str, Any]] = []
+            for card, score in data_hits:
+                if not _TABLE_DICT_MARK.search(card.content):
+                    continue
+                table_match = _TABLE_PATTERN.search(card.content)
+                db_match = _DATA_TYPE_PATTERN.search(card.content)
+                if table_match:
+                    records.append(
+                        {
+                            "database": db_match.group(1).strip() if db_match else "sandbox",
+                            "table_name": table_match.group(2).strip(),
+                            "table_comment": table_match.group(1).strip(),
+                            "content": card.content,
+                            "score": score,
+                        }
+                    )
 
-        documents: list[dict[str, Any]] = [
-            {
-                "rule_id": card.rule_id,
-                "title": card.title,
-                "dataset": card.role,
-                "content": card.content,
-                "score": score,
+            documents: list[dict[str, Any]] = [
+                {
+                    "rule_id": card.rule_id,
+                    "title": card.title,
+                    "dataset": card.role,
+                    "content": card.content,
+                    "score": score,
+                }
+                for card, score in doc_hits
+            ]
+
+            intent = decide_kb_intent(query, bool(records), bool(documents))
+            result: dict[str, Any] = {
+                "success": bool(records or documents),
+                "intent": intent,
             }
-            for card, score in doc_hits
-        ]
-
-        intent = decide_kb_intent(query, bool(records), bool(documents))
-        result: dict[str, Any] = {
-            "success": bool(records or documents),
-            "intent": intent,
-        }
-        if records and intent in {"DATA_QUERY", "BOTH"}:
-            result["records"] = records
-        if documents and intent in {"DOC_QA", "BOTH"}:
-            result["documents"] = documents
-        return result
+            if records and intent in {"DATA_QUERY", "BOTH"}:
+                result["records"] = records
+            if documents and intent in {"DOC_QA", "BOTH"}:
+                result["documents"] = documents
+            span.set_attributes(
+                {
+                    "kb.intent": intent,
+                    "kb.record_count": len(records),
+                    "kb.document_count": len(documents),
+                    "kb.success": result["success"],
+                }
+            )
+            return result
 
 
 def decide_kb_intent(query: str, data_hit: bool, doc_hit: bool) -> str:
-    """Classify KB intent combining retrieval hits with lexical DATA_HINTS / DOC_HINTS."""
+    """Classify KB intent combining retrieval hits with DATA_HINTS / DOC_HINTS.
+
+    When both data and doc hints appear in balanced proportions (e.g. '水压标准是多少' or
+    compound data+SOP questions), return `BOTH` rather than discarding one branch.
+    """
     if not data_hit and not doc_hit:
         return "NONE"
     if data_hit and not doc_hit:
@@ -455,8 +636,14 @@ def decide_kb_intent(query: str, data_hit: bool, doc_hit: bool) -> str:
         return "DOC_QA"
     data_score = sum(1 for hint in DATA_HINTS if hint in query)
     doc_score = sum(1 for hint in DOC_HINTS if hint in query)
-    if data_score > 0 and data_score >= doc_score:
+    if data_score == 0 and doc_score == 0:
+        return "BOTH"
+    if data_score > 0 and doc_score == 0:
         return "DATA_QUERY"
-    if doc_score > 0 and doc_score > data_score:
+    if doc_score > 0 and data_score == 0:
+        return "DOC_QA"
+    if data_score >= doc_score * 2:
+        return "DATA_QUERY"
+    if doc_score >= data_score * 2:
         return "DOC_QA"
     return "BOTH"

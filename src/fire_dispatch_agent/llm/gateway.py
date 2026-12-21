@@ -27,6 +27,7 @@ from jsonschema import Draft202012Validator, ValidationError
 from fire_dispatch_agent.admission.contracts import strict_json_loads
 from fire_dispatch_agent.config import Settings
 from fire_dispatch_agent.llm.ledger import CallLedger
+from fire_dispatch_agent.observability import get_tracer
 
 _RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
 _SCHEMA_FALLBACK_STATUS_CODES = frozenset({400, 422})
@@ -699,18 +700,40 @@ class OpenAICompatibleClient:
         max_tokens: int | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> LLMResponse:
-        result, _, _ = self._complete_raw(
-            messages,
-            stage=stage,
-            tools=tools,
-            json_schema=json_schema,
-            json_object=json_object,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            metadata=metadata,
-            record_success=True,
-        )
-        return result
+        with get_tracer().start_span(
+            "llm.complete",
+            kind="llm",
+            attributes={
+                "llm.mode": "live",
+                "llm.stage": stage,
+                "llm.model": self.settings.llm_model,
+                "llm.stream": False,
+                "llm.has_tools": bool(tools),
+                "llm.message_count": len(messages),
+            },
+        ) as span:
+            result, _, _ = self._complete_raw(
+                messages,
+                stage=stage,
+                tools=tools,
+                json_schema=json_schema,
+                json_object=json_object,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                metadata=metadata,
+                record_success=True,
+            )
+            span.set_attributes(
+                {
+                    "llm.model": result.model,
+                    "llm.input_tokens": result.usage["input_tokens"],
+                    "llm.output_tokens": result.usage["output_tokens"],
+                    "llm.total_tokens": result.usage["total_tokens"],
+                    "llm.tool_call_count": len(result.tool_calls),
+                }
+            )
+            span.set_content_attribute("llm.response_preview", result.content)
+            return result
 
     async def acomplete(
         self,
@@ -724,39 +747,61 @@ class OpenAICompatibleClient:
         max_tokens: int | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> LLMResponse:
-        request_id = f"REQ_{uuid.uuid4().hex[:12]}"
-        payload = self._build_chat_payload(
-            messages,
-            stage=stage,
-            tools=tools,
-            json_schema=json_schema,
-            json_object=json_object,
-            temperature=temperature,
-            max_tokens=max_tokens,
-        )
-        url = f"{self.settings.llm_base_url}/chat/completions"
-        data, elapsed = await self._apost_json_with_retry(
-            url=url,
-            api_key=self.settings.llm_api_key,
-            payload=payload,
-            request_id=request_id,
-            stage=stage,
-            metadata=metadata,
-            record_ledger=True,
-        )
-        result = self._parse_chat_completion(data, elapsed_ms=elapsed)
-        self.ledger.append(
-            request_id=request_id,
-            attempt_id=f"ATT_{uuid.uuid4().hex[:12]}",
-            stage=stage,
-            model=result.model,
-            status="success",
-            latency_ms=elapsed,
-            schema_valid=None,
-            usage=result.usage,
-            metadata=metadata,
-        )
-        return result
+        async with get_tracer().astart_span(
+            "llm.acomplete",
+            kind="llm",
+            attributes={
+                "llm.mode": "live",
+                "llm.stage": stage,
+                "llm.model": self.settings.llm_model,
+                "llm.stream": False,
+                "llm.has_tools": bool(tools),
+                "llm.message_count": len(messages),
+            },
+        ) as span:
+            request_id = f"REQ_{uuid.uuid4().hex[:12]}"
+            payload = self._build_chat_payload(
+                messages,
+                stage=stage,
+                tools=tools,
+                json_schema=json_schema,
+                json_object=json_object,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+            url = f"{self.settings.llm_base_url}/chat/completions"
+            data, elapsed = await self._apost_json_with_retry(
+                url=url,
+                api_key=self.settings.llm_api_key,
+                payload=payload,
+                request_id=request_id,
+                stage=stage,
+                metadata=metadata,
+                record_ledger=True,
+            )
+            result = self._parse_chat_completion(data, elapsed_ms=elapsed)
+            self.ledger.append(
+                request_id=request_id,
+                attempt_id=f"ATT_{uuid.uuid4().hex[:12]}",
+                stage=stage,
+                model=result.model,
+                status="success",
+                latency_ms=elapsed,
+                schema_valid=None,
+                usage=result.usage,
+                metadata=metadata,
+            )
+            span.set_attributes(
+                {
+                    "llm.model": result.model,
+                    "llm.input_tokens": result.usage["input_tokens"],
+                    "llm.output_tokens": result.usage["output_tokens"],
+                    "llm.total_tokens": result.usage["total_tokens"],
+                    "llm.tool_call_count": len(result.tool_calls),
+                }
+            )
+            span.set_content_attribute("llm.response_preview", result.content)
+            return result
 
     def _json_mode_candidates(self, has_schema: bool) -> list[str]:
         configured = self.settings.llm_json_mode
@@ -833,62 +878,111 @@ class OpenAICompatibleClient:
         work_messages = [dict(m) for m in messages]
         max_repairs = self.settings.llm_json_repair_retries
 
-        for repair_idx in range(max_repairs + 1):
-            call_meta = dict(metadata or {})
-            if repair_idx > 0:
-                call_meta["repair_attempt"] = repair_idx
-            response, request_id, attempt_id, resolved_meta = self._complete_with_json_fallback(
-                work_messages,
-                stage=stage,
-                json_schema=json_schema,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                metadata=call_meta,
-            )
-            try:
-                parsed = strict_json_loads(_extract_json_block(response.content))
-                if validator is not None:
-                    validator.validate(parsed)
-                self.ledger.append(
-                    request_id=request_id,
-                    attempt_id=attempt_id,
-                    stage=stage,
-                    model=response.model,
-                    status="success",
-                    latency_ms=response.latency_ms,
-                    schema_valid=(True if validator is not None else None),
-                    usage=response.usage,
-                    metadata=resolved_meta,
+        with get_tracer().start_span(
+            "llm.complete_json",
+            kind="llm",
+            attributes={
+                "llm.mode": "live",
+                "llm.stage": stage,
+                "llm.model": self.settings.llm_model,
+                "llm.has_schema": json_schema is not None,
+                "llm.message_count": len(messages),
+            },
+        ) as span:
+            total_in = 0
+            total_out = 0
+            total_tok = 0
+            for repair_idx in range(max_repairs + 1):
+                call_meta = dict(metadata or {})
+                if repair_idx > 0:
+                    call_meta["repair_attempt"] = repair_idx
+                response, request_id, attempt_id, resolved_meta = (
+                    self._complete_with_json_fallback(
+                        work_messages,
+                        stage=stage,
+                        json_schema=json_schema,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        metadata=call_meta,
+                    )
                 )
-                return parsed
-            except (ValueError, ValidationError) as exc:
-                self.ledger.append(
-                    request_id=request_id,
-                    attempt_id=attempt_id,
-                    stage=stage,
-                    model=response.model,
-                    status="schema_failed",
-                    latency_ms=response.latency_ms,
-                    schema_valid=False,
-                    usage=response.usage,
-                    error_type=type(exc).__name__,
-                    metadata=resolved_meta,
-                )
-                if repair_idx >= max_repairs:
-                    raise
-                err_summary = _format_validation_error(exc)
-                work_messages.append({"role": "assistant", "content": response.content})
-                work_messages.append(
-                    {
-                        "role": "user",
-                        "content": (
-                            f"上一次输出的 JSON 未通过校验（{err_summary}）。"
-                            "请修正错误并仅输出一个严格合法的 JSON，不要附加任何解释或多余字符。"
-                        ),
-                    }
-                )
+                total_in += response.usage["input_tokens"]
+                total_out += response.usage["output_tokens"]
+                total_tok += response.usage["total_tokens"]
+                try:
+                    parsed = strict_json_loads(_extract_json_block(response.content))
+                    if validator is not None:
+                        validator.validate(parsed)
+                    self.ledger.append(
+                        request_id=request_id,
+                        attempt_id=attempt_id,
+                        stage=stage,
+                        model=response.model,
+                        status="success",
+                        latency_ms=response.latency_ms,
+                        schema_valid=(True if validator is not None else None),
+                        usage=response.usage,
+                        metadata=resolved_meta,
+                    )
+                    span.set_attributes(
+                        {
+                            "llm.model": response.model,
+                            "llm.json_mode": resolved_meta.get("json_mode"),
+                            "llm.schema_valid": True if validator is not None else None,
+                            "llm.repair_attempts": repair_idx,
+                            "llm.input_tokens": total_in,
+                            "llm.output_tokens": total_out,
+                            "llm.total_tokens": total_tok,
+                        }
+                    )
+                    span.set_content_attribute("llm.response_preview", response.content)
+                    return parsed
+                except (ValueError, ValidationError) as exc:
+                    self.ledger.append(
+                        request_id=request_id,
+                        attempt_id=attempt_id,
+                        stage=stage,
+                        model=response.model,
+                        status="schema_failed",
+                        latency_ms=response.latency_ms,
+                        schema_valid=False,
+                        usage=response.usage,
+                        error_type=type(exc).__name__,
+                        metadata=resolved_meta,
+                    )
+                    span.add_event(
+                        "json_validation_failed",
+                        {
+                            "repair_attempt": repair_idx,
+                            "error_type": type(exc).__name__,
+                            "json_mode": resolved_meta.get("json_mode"),
+                        },
+                    )
+                    if repair_idx >= max_repairs:
+                        span.set_attributes(
+                            {
+                                "llm.schema_valid": False,
+                                "llm.repair_attempts": repair_idx,
+                                "llm.input_tokens": total_in,
+                                "llm.output_tokens": total_out,
+                                "llm.total_tokens": total_tok,
+                            }
+                        )
+                        raise
+                    err_summary = _format_validation_error(exc)
+                    work_messages.append({"role": "assistant", "content": response.content})
+                    work_messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                f"上一次输出的 JSON 未通过校验（{err_summary}）。"
+                                "请修正错误并仅输出一个严格合法的 JSON，"
+                                "不要附加任何解释或多余字符。"
+                            ),
+                        }
+                    )
 
-        raise RuntimeError("Unreachable JSON repair exhaustion")  # pragma: no cover
+            raise RuntimeError("Unreachable JSON repair exhaustion")  # pragma: no cover
 
     def stream_complete(
         self,
@@ -908,105 +1002,129 @@ class OpenAICompatibleClient:
         max_attempts = 1 + self.settings.llm_max_retries
         include_usage = self._supports_stream_options
 
-        attempt = 1
-        while True:
-            attempt_id = f"ATT_{uuid.uuid4().hex[:12]}"
-            payload = self._build_chat_payload(
-                messages,
-                stage=stage,
-                tools=tools,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                stream=True,
-                include_usage=include_usage,
-            )
-            started = time.perf_counter()
-            yielded_any = False
-            assembler = _StreamAssembler(self.settings.llm_model)
-
-            try:
-                with client.stream(
-                    "POST",
-                    url,
-                    headers=headers,
-                    json=payload,
-                    timeout=self.settings.llm_timeout_seconds,
-                ) as resp:
-                    if (
-                        resp.status_code in _SCHEMA_FALLBACK_STATUS_CODES
-                        and include_usage
-                    ):
-                        resp.read()
-                        include_usage = False
-                        with self._lock:
-                            self._supports_stream_options = False
-                        continue
-                    resp.raise_for_status()
-
-                    for line in resp.iter_lines():
-                        for chunk in assembler.feed_line(line):
-                            yielded_any = True
-                            yield chunk
-                        if assembler.done:
-                            break
-
-                elapsed = (time.perf_counter() - started) * 1000.0
-                final_resp = assembler.build_response(latency_ms=elapsed)
-                self.ledger.append(
-                    request_id=request_id,
-                    attempt_id=attempt_id,
+        with get_tracer().start_span(
+            "llm.stream_complete",
+            kind="llm",
+            attributes={
+                "llm.mode": "live",
+                "llm.stage": stage,
+                "llm.model": self.settings.llm_model,
+                "llm.stream": True,
+                "llm.has_tools": bool(tools),
+                "llm.message_count": len(messages),
+            },
+        ) as span:
+            attempt = 1
+            while True:
+                attempt_id = f"ATT_{uuid.uuid4().hex[:12]}"
+                payload = self._build_chat_payload(
+                    messages,
                     stage=stage,
-                    model=final_resp.model,
-                    status="success",
-                    latency_ms=elapsed,
-                    schema_valid=None,
-                    usage=final_resp.usage,
-                    metadata={**(metadata or {}), "stream": True, "attempt": attempt},
+                    tools=tools,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    stream=True,
+                    include_usage=include_usage,
                 )
-                yield StreamChunk(event_type="final", response=final_resp)
-                return
-            except httpx.HTTPStatusError as exc:
-                elapsed = (time.perf_counter() - started) * 1000.0
-                self.ledger.append(
-                    request_id=request_id,
-                    attempt_id=attempt_id,
-                    stage=stage,
-                    model=self.settings.llm_model,
-                    status="failed",
-                    latency_ms=elapsed,
-                    schema_valid=None,
-                    error_type=f"HTTPStatusError({exc.response.status_code})",
-                    metadata={**(metadata or {}), "stream": True, "attempt": attempt},
-                )
-                if not yielded_any and attempt < max_attempts and _is_retryable_status(exc):
-                    delay = _compute_retry_delay(
-                        attempt, self.settings.llm_retry_base_delay, exc.response
+                started = time.perf_counter()
+                yielded_any = False
+                assembler = _StreamAssembler(self.settings.llm_model)
+
+                try:
+                    with client.stream(
+                        "POST",
+                        url,
+                        headers=headers,
+                        json=payload,
+                        timeout=self.settings.llm_timeout_seconds,
+                    ) as resp:
+                        if (
+                            resp.status_code in _SCHEMA_FALLBACK_STATUS_CODES
+                            and include_usage
+                        ):
+                            resp.read()
+                            include_usage = False
+                            with self._lock:
+                                self._supports_stream_options = False
+                            span.add_event("stream_options_fallback")
+                            continue
+                        resp.raise_for_status()
+
+                        for line in resp.iter_lines():
+                            for chunk in assembler.feed_line(line):
+                                yielded_any = True
+                                yield chunk
+                            if assembler.done:
+                                break
+
+                    elapsed = (time.perf_counter() - started) * 1000.0
+                    final_resp = assembler.build_response(latency_ms=elapsed)
+                    self.ledger.append(
+                        request_id=request_id,
+                        attempt_id=attempt_id,
+                        stage=stage,
+                        model=final_resp.model,
+                        status="success",
+                        latency_ms=elapsed,
+                        schema_valid=None,
+                        usage=final_resp.usage,
+                        metadata={**(metadata or {}), "stream": True, "attempt": attempt},
                     )
-                    if delay > 0.0:
-                        time.sleep(delay)
-                    attempt += 1
-                    continue
-                raise
-            except _RETRYABLE_EXCEPTIONS as exc:
-                elapsed = (time.perf_counter() - started) * 1000.0
-                self.ledger.append(
-                    request_id=request_id,
-                    attempt_id=attempt_id,
-                    stage=stage,
-                    model=self.settings.llm_model,
-                    status="failed",
-                    latency_ms=elapsed,
-                    schema_valid=None,
-                    error_type=type(exc).__name__,
-                    metadata={**(metadata or {}), "stream": True, "attempt": attempt},
-                )
-                if not yielded_any and attempt < max_attempts:
-                    delay = _compute_retry_delay(attempt, self.settings.llm_retry_base_delay)
-                    if delay > 0.0:
-                        time.sleep(delay)
-                    attempt += 1
-                    continue
-                raise
+                    span.set_attributes(
+                        {
+                            "llm.model": final_resp.model,
+                            "llm.attempts": attempt,
+                            "llm.input_tokens": final_resp.usage["input_tokens"],
+                            "llm.output_tokens": final_resp.usage["output_tokens"],
+                            "llm.total_tokens": final_resp.usage["total_tokens"],
+                            "llm.tool_call_count": len(final_resp.tool_calls),
+                        }
+                    )
+                    span.set_content_attribute("llm.response_preview", final_resp.content)
+                    yield StreamChunk(event_type="final", response=final_resp)
+                    return
+                except httpx.HTTPStatusError as exc:
+                    elapsed = (time.perf_counter() - started) * 1000.0
+                    self.ledger.append(
+                        request_id=request_id,
+                        attempt_id=attempt_id,
+                        stage=stage,
+                        model=self.settings.llm_model,
+                        status="failed",
+                        latency_ms=elapsed,
+                        schema_valid=None,
+                        error_type=f"HTTPStatusError({exc.response.status_code})",
+                        metadata={**(metadata or {}), "stream": True, "attempt": attempt},
+                    )
+                    if not yielded_any and attempt < max_attempts and _is_retryable_status(exc):
+                        delay = _compute_retry_delay(
+                            attempt, self.settings.llm_retry_base_delay, exc.response
+                        )
+                        if delay > 0.0:
+                            time.sleep(delay)
+                        attempt += 1
+                        continue
+                    raise
+                except _RETRYABLE_EXCEPTIONS as exc:
+                    elapsed = (time.perf_counter() - started) * 1000.0
+                    self.ledger.append(
+                        request_id=request_id,
+                        attempt_id=attempt_id,
+                        stage=stage,
+                        model=self.settings.llm_model,
+                        status="failed",
+                        latency_ms=elapsed,
+                        schema_valid=None,
+                        error_type=type(exc).__name__,
+                        metadata={**(metadata or {}), "stream": True, "attempt": attempt},
+                    )
+                    if not yielded_any and attempt < max_attempts:
+                        delay = _compute_retry_delay(attempt, self.settings.llm_retry_base_delay)
+                        if delay > 0.0:
+                            time.sleep(delay)
+                        attempt += 1
+                        continue
+                    raise
 
     async def astream_complete(
         self,
@@ -1026,120 +1144,156 @@ class OpenAICompatibleClient:
         max_attempts = 1 + self.settings.llm_max_retries
         include_usage = self._supports_stream_options
 
-        attempt = 1
-        while True:
-            attempt_id = f"ATT_{uuid.uuid4().hex[:12]}"
-            payload = self._build_chat_payload(
-                messages,
-                stage=stage,
-                tools=tools,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                stream=True,
-                include_usage=include_usage,
-            )
-            started = time.perf_counter()
-            yielded_any = False
-            assembler = _StreamAssembler(self.settings.llm_model)
-
-            try:
-                async with client.stream(
-                    "POST",
-                    url,
-                    headers=headers,
-                    json=payload,
-                    timeout=self.settings.llm_timeout_seconds,
-                ) as resp:
-                    if (
-                        resp.status_code in _SCHEMA_FALLBACK_STATUS_CODES
-                        and include_usage
-                    ):
-                        await resp.aread()
-                        include_usage = False
-                        with self._lock:
-                            self._supports_stream_options = False
-                        continue
-                    resp.raise_for_status()
-
-                    async for line in resp.aiter_lines():
-                        for chunk in assembler.feed_line(line):
-                            yielded_any = True
-                            yield chunk
-                        if assembler.done:
-                            break
-
-                elapsed = (time.perf_counter() - started) * 1000.0
-                final_resp = assembler.build_response(latency_ms=elapsed)
-                self.ledger.append(
-                    request_id=request_id,
-                    attempt_id=attempt_id,
+        async with get_tracer().astart_span(
+            "llm.astream_complete",
+            kind="llm",
+            attributes={
+                "llm.mode": "live",
+                "llm.stage": stage,
+                "llm.model": self.settings.llm_model,
+                "llm.stream": True,
+                "llm.has_tools": bool(tools),
+                "llm.message_count": len(messages),
+            },
+        ) as span:
+            attempt = 1
+            while True:
+                attempt_id = f"ATT_{uuid.uuid4().hex[:12]}"
+                payload = self._build_chat_payload(
+                    messages,
                     stage=stage,
-                    model=final_resp.model,
-                    status="success",
-                    latency_ms=elapsed,
-                    schema_valid=None,
-                    usage=final_resp.usage,
-                    metadata={**(metadata or {}), "stream": True, "attempt": attempt},
+                    tools=tools,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    stream=True,
+                    include_usage=include_usage,
                 )
-                yield StreamChunk(event_type="final", response=final_resp)
-                return
-            except httpx.HTTPStatusError as exc:
-                elapsed = (time.perf_counter() - started) * 1000.0
-                self.ledger.append(
-                    request_id=request_id,
-                    attempt_id=attempt_id,
-                    stage=stage,
-                    model=self.settings.llm_model,
-                    status="failed",
-                    latency_ms=elapsed,
-                    schema_valid=None,
-                    error_type=f"HTTPStatusError({exc.response.status_code})",
-                    metadata={**(metadata or {}), "stream": True, "attempt": attempt},
-                )
-                if not yielded_any and attempt < max_attempts and _is_retryable_status(exc):
-                    delay = _compute_retry_delay(
-                        attempt, self.settings.llm_retry_base_delay, exc.response
+                started = time.perf_counter()
+                yielded_any = False
+                assembler = _StreamAssembler(self.settings.llm_model)
+
+                try:
+                    async with client.stream(
+                        "POST",
+                        url,
+                        headers=headers,
+                        json=payload,
+                        timeout=self.settings.llm_timeout_seconds,
+                    ) as resp:
+                        if (
+                            resp.status_code in _SCHEMA_FALLBACK_STATUS_CODES
+                            and include_usage
+                        ):
+                            await resp.aread()
+                            include_usage = False
+                            with self._lock:
+                                self._supports_stream_options = False
+                            span.add_event("stream_options_fallback")
+                            continue
+                        resp.raise_for_status()
+
+                        async for line in resp.aiter_lines():
+                            for chunk in assembler.feed_line(line):
+                                yielded_any = True
+                                yield chunk
+                            if assembler.done:
+                                break
+
+                    elapsed = (time.perf_counter() - started) * 1000.0
+                    final_resp = assembler.build_response(latency_ms=elapsed)
+                    self.ledger.append(
+                        request_id=request_id,
+                        attempt_id=attempt_id,
+                        stage=stage,
+                        model=final_resp.model,
+                        status="success",
+                        latency_ms=elapsed,
+                        schema_valid=None,
+                        usage=final_resp.usage,
+                        metadata={**(metadata or {}), "stream": True, "attempt": attempt},
                     )
-                    if delay > 0.0:
-                        await asyncio.sleep(delay)
-                    attempt += 1
-                    continue
-                raise
-            except _RETRYABLE_EXCEPTIONS as exc:
-                elapsed = (time.perf_counter() - started) * 1000.0
-                self.ledger.append(
-                    request_id=request_id,
-                    attempt_id=attempt_id,
-                    stage=stage,
-                    model=self.settings.llm_model,
-                    status="failed",
-                    latency_ms=elapsed,
-                    schema_valid=None,
-                    error_type=type(exc).__name__,
-                    metadata={**(metadata or {}), "stream": True, "attempt": attempt},
-                )
-                if not yielded_any and attempt < max_attempts:
-                    delay = _compute_retry_delay(attempt, self.settings.llm_retry_base_delay)
-                    if delay > 0.0:
-                        await asyncio.sleep(delay)
-                    attempt += 1
-                    continue
-                raise
+                    span.set_attributes(
+                        {
+                            "llm.model": final_resp.model,
+                            "llm.attempts": attempt,
+                            "llm.input_tokens": final_resp.usage["input_tokens"],
+                            "llm.output_tokens": final_resp.usage["output_tokens"],
+                            "llm.total_tokens": final_resp.usage["total_tokens"],
+                            "llm.tool_call_count": len(final_resp.tool_calls),
+                        }
+                    )
+                    span.set_content_attribute("llm.response_preview", final_resp.content)
+                    yield StreamChunk(event_type="final", response=final_resp)
+                    return
+                except httpx.HTTPStatusError as exc:
+                    elapsed = (time.perf_counter() - started) * 1000.0
+                    self.ledger.append(
+                        request_id=request_id,
+                        attempt_id=attempt_id,
+                        stage=stage,
+                        model=self.settings.llm_model,
+                        status="failed",
+                        latency_ms=elapsed,
+                        schema_valid=None,
+                        error_type=f"HTTPStatusError({exc.response.status_code})",
+                        metadata={**(metadata or {}), "stream": True, "attempt": attempt},
+                    )
+                    if not yielded_any and attempt < max_attempts and _is_retryable_status(exc):
+                        delay = _compute_retry_delay(
+                            attempt, self.settings.llm_retry_base_delay, exc.response
+                        )
+                        if delay > 0.0:
+                            await asyncio.sleep(delay)
+                        attempt += 1
+                        continue
+                    raise
+                except _RETRYABLE_EXCEPTIONS as exc:
+                    elapsed = (time.perf_counter() - started) * 1000.0
+                    self.ledger.append(
+                        request_id=request_id,
+                        attempt_id=attempt_id,
+                        stage=stage,
+                        model=self.settings.llm_model,
+                        status="failed",
+                        latency_ms=elapsed,
+                        schema_valid=None,
+                        error_type=type(exc).__name__,
+                        metadata={**(metadata or {}), "stream": True, "attempt": attempt},
+                    )
+                    if not yielded_any and attempt < max_attempts:
+                        delay = _compute_retry_delay(attempt, self.settings.llm_retry_base_delay)
+                        if delay > 0.0:
+                            await asyncio.sleep(delay)
+                        attempt += 1
+                        continue
+                    raise
 
     def embed(self, texts: list[str]) -> list[list[float]] | None:
         if not self.settings.embeddings_enabled or not texts:
             return None
-        url = f"{self.settings.embedding_base_url}/embeddings"
-        payload = {"model": self.settings.embedding_model, "input": texts}
-        api_key = self.settings.embedding_api_key or self.settings.llm_api_key
-        request_id = f"REQ_{uuid.uuid4().hex[:12]}"
-        data, _ = self._post_json_with_retry(
-            url=url,
-            api_key=api_key,
-            payload=payload,
-            request_id=request_id,
-            stage="embedding",
-            record_ledger=False,
-        )
-        items = sorted(data.get("data") or [], key=lambda item: item.get("index", 0))
-        return [list(map(float, item["embedding"])) for item in items]
+        with get_tracer().start_span(
+            "llm.embed",
+            kind="llm",
+            attributes={
+                "llm.mode": "live",
+                "llm.stage": "embedding",
+                "llm.model": self.settings.embedding_model,
+                "llm.batch_size": len(texts),
+            },
+        ) as span:
+            url = f"{self.settings.embedding_base_url}/embeddings"
+            payload = {"model": self.settings.embedding_model, "input": texts}
+            api_key = self.settings.embedding_api_key or self.settings.llm_api_key
+            request_id = f"REQ_{uuid.uuid4().hex[:12]}"
+            data, _ = self._post_json_with_retry(
+                url=url,
+                api_key=api_key,
+                payload=payload,
+                request_id=request_id,
+                stage="embedding",
+                record_ledger=False,
+            )
+            items = sorted(data.get("data") or [], key=lambda item: item.get("index", 0))
+            vectors = [list(map(float, item["embedding"])) for item in items]
+            span.set_attribute("llm.vector_count", len(vectors))
+            return vectors

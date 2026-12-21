@@ -44,10 +44,11 @@
 │           hydrants, key sites, historical stats)                        │
 │       (3) Incident group-chat messages (unretracted + media metadata)   │
 ├─────────────────────────────────────────────────────────────────────────┤
-│  Layer 1: Shared Foundation                                             │
-│     • config.py   — Typed `.env` settings (`offline` / `live` modes)    │
-│     • llm/        — OpenAI-compatible gateway, call ledger, replay mock │
-│     • knowledge/  — Pure-Python local hybrid retriever (BM25 + opt emb) │
+│  Layer 1: Shared Foundation & Cross-Cutting Observability               │
+│     • config.py      — Typed `.env` settings (`offline` / `live` modes) │
+│     • llm/           — OpenAI gateway (retry/fallback/stream) & mock    │
+│     • knowledge/     — Dual BM25+vector retriever, disk cache & chunks   │
+│     • observability/ — Contextvars span tracer, JSONL & optional OTel   │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -93,15 +94,16 @@ flowchart LR
 
 | Module | Layer | Core Responsibilities | Key Invariants / Contracts |
 |---|---|---|---|
-| `config.py` | Foundation | Pydantic Settings loader for `.env` (`FDA_MODE`, OpenAI-compatible URL/model/key, paths, optional embedding & ASR flags). | Never hardcode keys; default `FDA_MODE=offline`. |
-| `llm/` | Foundation | Provider-agnostic `httpx` OpenAI-compatible Chat Completions client, structured JSON Schema helper, per-attempt call ledger, and deterministic offline replay mock. | Every LLM call attempt is recorded (latency, status, schema validity); offline replay requires zero network. |
-| `knowledge/` | Foundation | Pure-Python local hybrid retriever (lexical/BM25 + optional OpenAI-compatible embeddings) over sanitized corpora (`SCENE`, `ALIAS`, `WRITING`, `CASE`, `SOP`, `SCHEMA_DICT`). | Deterministic `rule_id` deduplication via `dataset/document/segment/content_hash`. |
+| `config.py` | Foundation | Pydantic Settings loader for `.env` (`FDA_MODE`, OpenAI-compatible URL/model/key, retry/JSON fallback, paths, tracing, optional embedding & ASR flags). | Never hardcode keys; default `FDA_MODE=offline`. |
+| `llm/` | Foundation | Provider-agnostic `httpx` OpenAI-compatible client (connection pooling, retries, `json_schema`→`json_object` fallback & self-repair, sync/async SSE streaming), attempt ledger, and offline replay mock. | Every LLM call attempt & schema validation outcome is recorded; offline replay requires zero network. |
+| `knowledge/` | Foundation | Pure-Python dual-path hybrid retriever (BM25 + full-pool semantic vector union fusion, persistent disk embedding cache, overlap chunking) over sanitized corpora (`SCENE`, `ALIAS`, `WRITING`, `CASE`, `SOP`, `SCHEMA_DICT`). | Deterministic `rule_id` deduplication via `dataset/document/segment/content_hash`. |
+| `observability/` | Cross-Cutting | Zero-dependency `contextvars` parent-child span tracer covering intake, admission, reporting, RAG, LLM calls & ReAct tools; bounded in-memory tree store, append-only JSONL exporter, and optional OpenTelemetry bridge. | Auto-redacts secrets/API keys; never breaks business logic when tracing is disabled or OTel is absent. |
 | `intake/` | Upstream | Optional 16kHz WAV prep & ASR/diarization hooks; strict same-cluster speaker-role adjudication (`caller`/`dispatcher`/`unknown`); knowledge-augmented open proposal compiler. | Cross-cluster citations rejected; mixed clusters downgrade to `unknown`; multi-segment runs enforce append-only prefix consistency. |
 | `admission/` | Upstream | `A_v2` JSON Schema validator; 23-slot rule checks; identity hash verification; character-level citation slice verification; 7-op topological DAG execution; replay consistency self-check; 3-column reportable view projector. | `0 <= start < end <= len(text)` and `turn.text[start:end] == quote`; `source_kind == turn.role`; cycles fail hard; post-commit replay must match materialized state. |
 | `reporting/` | Upstream | Post-admission extraction of `initial.*` sections; Arabic + Chinese numeral regex verification; district-in-address containment check; `T001` (general) & `T005` (social/public rescue) Markdown renderer + *Pending Verification* list. | Never emit unverified numbers or out-of-address districts; preserve `null` vs `0` distinction. |
 | `storage/` | Shared Hub | Unified SQLite schema, migrations, and typed repository layer connecting upstream and downstream by `incident_id`: append-only `admission_events` & `admission_batches`, `incident_views`, `incident_reports`, `pipeline_checkpoints`, synthetic command tables (`incidents`, `dispatched_units`, `field_updates`, `fire_stations`, `hydrants`, `key_units`, `fire_stats`), `group_messages`, and conversation history (`conversations`, `chat_messages`). | Event table is strictly append-only via SQLite `BEFORE UPDATE`/`BEFORE DELETE` triggers; synthetic seed is idempotent and deterministic. |
 | `command/` | Downstream | 3-tier deterministic router (YAML `strong`/`normal`/`exclude`/`minScore` → character bigram matcher `>= 0.45` → local hybrid KB); `SKILL.md` `## ` section slicer; `sqlId` parameterized template catalog (`?` binding); `sqlglot` AST read-only SQL guard; ReAct loop; upstream evidence/report read tool; auto group-chat fusion; structured chart emitter; `MessageTrimHook`. | Prefer `sqlId` templates over free-hand SQL; reject any non-`SELECT`/multi-statement/DDL/DML/PRAGMA/ATTACH query via `sqlglot` AST; cap context bloat via `MessageTrimHook`. |
-| `api/` & `cli.py` | Interfaces | `cli.py` (`fda seed`, `fda replay`, `fda intake`, `fda chat`, `fda serve`) and FastAPI SSE server (`/health`, `/api/intake`, `/api/incidents/{incident_id}`, `/api/chat`, `/api/chat/stream`, `/api/conversations`) emitting thinking, progress, text, structured tables, and charts. | Both CLI and API share identical service orchestration and run in `offline` or `live` mode. |
+| `api/` & `cli.py` | Interfaces | `cli.py` (`fda seed`, `fda replay`, `fda intake`, `fda chat`, `fda serve`) and FastAPI SSE server (`/health`, `/api/intake`, `/api/incidents/{incident_id}`, `/api/chat`, `/api/chat/stream`, `/api/conversations`, `/api/traces`, `/api/traces/{trace_id}`) emitting thinking, progress, token-level text deltas, structured tables, and charts. | Both CLI and API share identical service orchestration and run in `offline` or `live` mode. |
 
 ---
 

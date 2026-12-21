@@ -32,6 +32,7 @@ from fire_dispatch_agent.intake.proposal import (
 from fire_dispatch_agent.intake.speaker_roles import infer_speaker_roles
 from fire_dispatch_agent.knowledge.retriever import LocalHybridRetriever
 from fire_dispatch_agent.llm import LLMClient, create_llm_client
+from fire_dispatch_agent.observability import get_tracer
 from fire_dispatch_agent.reporting.renderer import generate_and_persist_initial_report
 from fire_dispatch_agent.storage.repository import StorageRepository
 
@@ -115,7 +116,12 @@ def run_intake_pipeline(
     """Execute the full zero-Dify upstream intake, admission, and verified reporting pipeline."""
     cfg = settings or get_settings()
     client = llm_client or create_llm_client(cfg)
-    kb = retriever or LocalHybridRetriever(cfg.resolved_data_dir / "knowledge", llm_client=client)
+    kb = retriever or LocalHybridRetriever(
+        cfg.resolved_data_dir / "knowledge",
+        llm_client=client,
+        embedding_cache_path=cfg.resolved_embedding_cache_path,
+        embedding_model=cfg.embedding_model,
+    )
     target_db = Path(db_path).resolve() if db_path is not None else cfg.resolved_sandbox_db
     repo = StorageRepository(target_db)
 
@@ -140,135 +146,196 @@ def run_intake_pipeline(
             code="close_requires_end",
         )
 
-    # Step 1: Speaker-role guard (adjudicate unknown acoustic clusters before prefix/extraction)
-    working_task, role_audit = infer_speaker_roles(working_task, client)
-    case = working_task["case"]
-    call_id = case["call_id"]
-    incident_id = case["incident_id"]
+    tracer = get_tracer()
+    with tracer.start_span(
+        "intake.pipeline",
+        kind="internal",
+        attributes={
+            "incident_id": case["incident_id"],
+            "call_id": case["call_id"],
+            "intake.close": close,
+            "intake.turn_count": len(turns),
+            "mode": cfg.mode,
+        },
+    ) as root_span:
+        # Step 1: Speaker-role guard (adjudicate unknown acoustic clusters)
+        with tracer.start_span("intake.speaker_roles", kind="internal") as role_span:
+            working_task, role_audit = infer_speaker_roles(working_task, client)
+            role_span.set_attribute("role_audit.status", role_audit.get("status"))
+        case = working_task["case"]
+        call_id = case["call_id"]
+        incident_id = case["incident_id"]
 
-    # Step 2: Append-only multi-segment prefix consistency check
-    current_prefix = _turn_prefix_fingerprint(working_task["turns"])
-    checkpoint = repo.get_pipeline_checkpoint(call_id)
-    text_grew = _check_prefix_consistency(checkpoint, current_prefix, close=close)
+        # Step 2: Append-only multi-segment prefix consistency check
+        with tracer.start_span("intake.prefix_check", kind="internal") as prefix_span:
+            current_prefix = _turn_prefix_fingerprint(working_task["turns"])
+            checkpoint = repo.get_pipeline_checkpoint(call_id)
+            text_grew = _check_prefix_consistency(checkpoint, current_prefix, close=close)
+            prefix_span.set_attribute("prefix.text_grew", text_grew)
 
-    effective_run_id = (
-        run_id or f"run-{datetime.now(UTC).strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}"
-    )
+        effective_run_id = (
+            run_id or f"run-{datetime.now(UTC).strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}"
+        )
+        root_span.set_attribute("run_id", effective_run_id)
 
-    if checkpoint and checkpoint.get("closed") and not text_grew and close:
-        existing_views = repo.get_incident_views(incident_id)
-        existing_reports = repo.get_incident_reports(incident_id)
+        if checkpoint and checkpoint.get("closed") and not text_grew and close:
+            existing_views = repo.get_incident_views(incident_id)
+            existing_reports = repo.get_incident_reports(incident_id)
+            root_span.set_attribute("intake.reused_closed", True)
+            return {
+                "status": checkpoint.get("last_status", "applied"),
+                "reused_closed": True,
+                "run_id": checkpoint.get("last_run_id", effective_run_id),
+                "trace_id": root_span.trace_id,
+                "incident_id": incident_id,
+                "call_id": call_id,
+                "role_audit": role_audit,
+                "handoff_status": checkpoint.get("handoff_status"),
+                "view": existing_views[0]["view"] if existing_views else None,
+                "report": existing_reports[0] if existing_reports else None,
+            }
+
+        # Step 3: Local hybrid RAG knowledge retrieval
+        with tracer.start_span("intake.knowledge_retrieval", kind="internal"):
+            plan_messages = [
+                {"role": "system", "content": KNOWLEDGE_PLANNER_PROMPT},
+                {"role": "user", "content": json.dumps(working_task, ensure_ascii=False)},
+            ]
+            knowledge_plan = client.complete_json(
+                plan_messages,
+                stage="knowledge_plan",
+                json_schema=KNOWLEDGE_PLANNER_SCHEMA,
+                metadata={"call_id": call_id, "incident_id": incident_id},
+            )
+            knowledge_json = kb.execute_plan(knowledge_plan, top_k=5)
+
+        # Step 4: Knowledge-augmented open proposal extraction & compilation
+        with tracer.start_span("intake.proposal_extraction", kind="internal") as prop_span:
+            model_view, compile_context = prepare_extraction_input(working_task, knowledge_json)
+            extract_messages = [
+                {"role": "system", "content": EXTRACTION_SYSTEM_PROMPT},
+                {"role": "user", "content": json.dumps(model_view, ensure_ascii=False)},
+            ]
+            rows_payload = client.complete_json(
+                extract_messages,
+                stage="extraction",
+                json_schema=ROWS_SCHEMA,
+                metadata={"call_id": call_id, "incident_id": incident_id},
+            )
+            proposal_v1, transport_audit = compile_extract_rows(rows_payload, compile_context)
+            proposal_v2 = use_turn_ids(proposal_v1, working_task)
+            prop_span.set_attributes(
+                {
+                    "proposal.status": proposal_v1.get("status"),
+                    "proposal.operation_count": len(proposal_v2.get("operations", [])),
+                    "proposal.candidate_count": len(proposal_v2.get("candidates", [])),
+                }
+            )
+
+        # Step 5: Deterministic admission engine -> SQLite append-only ledger + replay + 3-col view
+        with tracer.start_span(
+            "admission.admit_proposal",
+            kind="internal",
+            attributes={"incident_id": incident_id, "call_id": call_id},
+        ) as adm_span:
+            admission_result = admit_proposal(
+                task_input=working_task,
+                proposal=proposal_v2,
+                knowledge=knowledge_json,
+                db_path=target_db,
+                batch_id=effective_run_id,
+            )
+            view = admission_result["view"]
+            execution = admission_result["execution"]
+            adm_span.set_attributes(
+                {
+                    "admission.status": execution["status"],
+                    "admission.current_facts": len(view.get("current_facts", [])),
+                    "admission.unresolved_facts": len(view.get("unresolved_facts", [])),
+                    "admission.disputed_facts": len(view.get("disputed_facts", [])),
+                    "admission.evidence_count": len(view.get("evidence", [])),
+                }
+            )
+
+        # Step 6: Handoff & verified T001/T005 initial report when closing
+        handoff_status: str | None = None
+        report_result: dict[str, Any] | None = None
+        if close:
+            with tracer.start_span(
+                "reporting.initial_report",
+                kind="internal",
+                attributes={"incident_id": incident_id, "call_id": call_id},
+            ) as rep_span:
+                needs_review = (
+                    execution["status"] in {"partial", "pending"}
+                    or proposal_v1.get("status") == "needs_review"
+                    or any(
+                        view.get(key)
+                        for key in (
+                            "unresolved_facts",
+                            "disputed_facts",
+                            "unresolved_conflicts",
+                            "pending_candidates",
+                            "pending_operations",
+                            "unavailable_knowledge_rule_refs",
+                        )
+                    )
+                )
+                handoff_status = "needs_review" if needs_review else "ready_for_report"
+                report_result = generate_and_persist_initial_report(
+                    view=view,
+                    task_input=working_task,
+                    llm_client=client,
+                    db_path=target_db,
+                    call_label=call_label or call_id,
+                    handoff_status=handoff_status,
+                )
+                rep_span.set_attributes(
+                    {
+                        "report.handoff_status": handoff_status,
+                        "report.template_id": report_result.get("template_id"),
+                        "report.review_check_count": len(report_result.get("review_checks", [])),
+                    }
+                )
+
+        new_checkpoint = {
+            "call_id": call_id,
+            "incident_id": incident_id,
+            "last_prefix": current_prefix,
+            "last_cutoff": case["cutoff_turn"],
+            "last_run_id": effective_run_id,
+            "last_status": execution["status"],
+            "handoff_status": handoff_status,
+            "input_fingerprint": canonical_hash(current_prefix),
+            "closed": bool(close),
+            "updated_at": datetime.now(UTC).isoformat(),
+        }
+        repo.save_pipeline_checkpoint(
+            call_id=call_id,
+            incident_id=incident_id,
+            checkpoint=new_checkpoint,
+        )
+
+        root_span.set_attributes(
+            {
+                "intake.status": execution["status"],
+                "intake.handoff_status": handoff_status,
+            }
+        )
         return {
-            "status": checkpoint.get("last_status", "applied"),
-            "reused_closed": True,
-            "run_id": checkpoint.get("last_run_id", effective_run_id),
+            "status": execution["status"],
+            "reused_closed": False,
+            "run_id": effective_run_id,
+            "trace_id": root_span.trace_id,
             "incident_id": incident_id,
             "call_id": call_id,
+            "task_input": working_task,
             "role_audit": role_audit,
-            "handoff_status": checkpoint.get("handoff_status"),
-            "view": existing_views[0]["view"] if existing_views else None,
-            "report": existing_reports[0] if existing_reports else None,
+            "knowledge": knowledge_json,
+            "proposal": proposal_v2,
+            "transport_audit": transport_audit,
+            "admission": admission_result,
+            "view": view,
+            "handoff_status": handoff_status,
+            "report": report_result,
         }
-
-    # Step 3: Local hybrid RAG knowledge retrieval
-    plan_messages = [
-        {"role": "system", "content": KNOWLEDGE_PLANNER_PROMPT},
-        {"role": "user", "content": json.dumps(working_task, ensure_ascii=False)},
-    ]
-    knowledge_plan = client.complete_json(
-        plan_messages,
-        stage="knowledge_plan",
-        json_schema=KNOWLEDGE_PLANNER_SCHEMA,
-        metadata={"call_id": call_id, "incident_id": incident_id},
-    )
-    knowledge_json = kb.execute_plan(knowledge_plan, top_k=5)
-
-    # Step 4: Knowledge-augmented open proposal extraction & compilation
-    model_view, compile_context = prepare_extraction_input(working_task, knowledge_json)
-    extract_messages = [
-        {"role": "system", "content": EXTRACTION_SYSTEM_PROMPT},
-        {"role": "user", "content": json.dumps(model_view, ensure_ascii=False)},
-    ]
-    rows_payload = client.complete_json(
-        extract_messages,
-        stage="extraction",
-        json_schema=ROWS_SCHEMA,
-        metadata={"call_id": call_id, "incident_id": incident_id},
-    )
-    proposal_v1, transport_audit = compile_extract_rows(rows_payload, compile_context)
-    proposal_v2 = use_turn_ids(proposal_v1, working_task)
-
-    # Step 5: Deterministic admission engine -> SQLite append-only ledger + replay + 3-col view
-    admission_result = admit_proposal(
-        task_input=working_task,
-        proposal=proposal_v2,
-        knowledge=knowledge_json,
-        db_path=target_db,
-        batch_id=effective_run_id,
-    )
-    view = admission_result["view"]
-    execution = admission_result["execution"]
-
-    # Step 6: Handoff & verified T001/T005 initial report when closing
-    handoff_status: str | None = None
-    report_result: dict[str, Any] | None = None
-    if close:
-        needs_review = (
-            execution["status"] in {"partial", "pending"}
-            or proposal_v1.get("status") == "needs_review"
-            or any(
-                view.get(key)
-                for key in (
-                    "unresolved_facts",
-                    "disputed_facts",
-                    "unresolved_conflicts",
-                    "pending_candidates",
-                    "pending_operations",
-                    "unavailable_knowledge_rule_refs",
-                )
-            )
-        )
-        handoff_status = "needs_review" if needs_review else "ready_for_report"
-        report_result = generate_and_persist_initial_report(
-            view=view,
-            task_input=working_task,
-            llm_client=client,
-            db_path=target_db,
-            call_label=call_label or call_id,
-            handoff_status=handoff_status,
-        )
-
-    new_checkpoint = {
-        "call_id": call_id,
-        "incident_id": incident_id,
-        "last_prefix": current_prefix,
-        "last_cutoff": case["cutoff_turn"],
-        "last_run_id": effective_run_id,
-        "last_status": execution["status"],
-        "handoff_status": handoff_status,
-        "input_fingerprint": canonical_hash(current_prefix),
-        "closed": bool(close),
-        "updated_at": datetime.now(UTC).isoformat(),
-    }
-    repo.save_pipeline_checkpoint(
-        call_id=call_id,
-        incident_id=incident_id,
-        checkpoint=new_checkpoint,
-    )
-
-    return {
-        "status": execution["status"],
-        "reused_closed": False,
-        "run_id": effective_run_id,
-        "incident_id": incident_id,
-        "call_id": call_id,
-        "task_input": working_task,
-        "role_audit": role_audit,
-        "knowledge": knowledge_json,
-        "proposal": proposal_v2,
-        "transport_audit": transport_audit,
-        "admission": admission_result,
-        "view": view,
-        "handoff_status": handoff_status,
-        "report": report_result,
-    }

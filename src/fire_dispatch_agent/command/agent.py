@@ -23,6 +23,7 @@ from fire_dispatch_agent.command.tools import CommandSessionState, CommandToolse
 from fire_dispatch_agent.config import Settings, get_settings
 from fire_dispatch_agent.knowledge.retriever import LocalHybridRetriever
 from fire_dispatch_agent.llm import LLMClient, create_llm_client
+from fire_dispatch_agent.observability import get_tracer
 from fire_dispatch_agent.storage.repository import StorageRepository
 
 _GROUP_PREFETCH_KEYWORDS = (
@@ -79,6 +80,7 @@ class CommandResponse:
     charts: list[dict[str, Any]] = field(default_factory=list)
     group_messages: dict[str, Any] | None = None
     upstream_context: dict[str, Any] | None = None
+    trace_id: str | None = None
     events: list[AgentEvent] = field(default_factory=list)
 
 
@@ -101,6 +103,8 @@ class CommandAgent:
         self.retriever = retriever or LocalHybridRetriever(
             self.settings.resolved_data_dir / "knowledge",
             llm_client=self.llm_client,
+            embedding_cache_path=self.settings.resolved_embedding_cache_path,
+            embedding_model=self.settings.embedding_model,
         )
         self.skill_loader = SkillSectionLoader(self.settings.resolved_configs_dir / "skills")
         self.scenario_registry = ScenarioRegistry(self.settings.resolved_configs_dir / "scenarios")
@@ -187,92 +191,125 @@ class CommandAgent:
         )
         session_id = uuid.uuid4().hex[:8]
         session = CommandSessionState(session_id=session_id, incident_id=clean_incident)
+        tracer = get_tracer()
 
-        self.repo.upsert_conversation(
-            conversation_id=conv_id,
-            first_prompt=query,
-            user_id=user_id,
-            incident_id=clean_incident,
-        )
-
-        # Step 1: 3-tier deterministic router
-        route = self.router.route(query)
-        if route.scenario is not None:
-            session.scenario_id = route.scenario.id
-            yield AgentEvent(
-                "thinking",
-                {
-                    "text": f"路由命中[{route.tier}]：{route.scenario.name}（{route.scenario.id}）",
-                    "progress": 10,
-                },
-            )
-        else:
-            yield AgentEvent(
-                "thinking",
-                {"text": f"路由进入本地混合知识库兜底（{route.tier}）", "progress": 10},
-            )
-
-        instruction = self._build_instruction(
-            route=route, session=session, incident_id=clean_incident
-        )
-        toolset = CommandToolset(
-            db_path=self.db_path,
-            scenario_registry=self.scenario_registry,
-            retriever=self.retriever,
-            session=session,
-            max_sql_rows=self.settings.max_sql_rows,
-            group_max_messages=self.settings.group_chat_max_messages,
-        )
-
-        # Prefetch group messages for field-situation queries when incident_id is active
-        if clean_incident and should_prefetch_group_messages(query):
-            toolset.query_group_messages(clean_incident)
-            yield AgentEvent("progress", {"step": "prefetch_group_messages", "progress": 20})
-
-        if self.settings.is_offline:
-            final_answer = yield from self._run_offline_react(
-                query=query,
-                route=route,
-                toolset=toolset,
-                session=session,
+        with tracer.start_span(
+            "command.query",
+            kind="internal",
+            attributes={
+                "incident_id": clean_incident,
+                "conversation_id": conv_id,
+                "user_id": user_id,
+                "mode": self.settings.mode,
+            },
+        ) as root_span:
+            root_span.set_content_attribute("command.query", query)
+            self.repo.upsert_conversation(
+                conversation_id=conv_id,
+                first_prompt=query,
+                user_id=user_id,
                 incident_id=clean_incident,
             )
-        else:
-            final_answer = yield from self._run_live_react(
-                query=query,
-                instruction=instruction,
-                route=route,
-                toolset=toolset,
+
+            # Step 1: 3-tier deterministic router
+            with tracer.start_span("command.route", kind="internal") as route_span:
+                route = self.router.route(query)
+                route_span.set_attributes(
+                    {
+                        "route.tier": route.tier,
+                        "route.scenario_id": route.scenario.id if route.scenario else None,
+                    }
+                )
+            if route.scenario is not None:
+                session.scenario_id = route.scenario.id
+                yield AgentEvent(
+                    "thinking",
+                    {
+                        "text": (
+                            f"路由命中[{route.tier}]：{route.scenario.name}"
+                            f"（{route.scenario.id}）"
+                        ),
+                        "progress": 10,
+                    },
+                )
+            else:
+                yield AgentEvent(
+                    "thinking",
+                    {"text": f"路由进入本地混合知识库兜底（{route.tier}）", "progress": 10},
+                )
+
+            instruction = self._build_instruction(
+                route=route, session=session, incident_id=clean_incident
+            )
+            toolset = CommandToolset(
+                db_path=self.db_path,
+                scenario_registry=self.scenario_registry,
+                retriever=self.retriever,
                 session=session,
-                history=history or [],
+                max_sql_rows=self.settings.max_sql_rows,
+                group_max_messages=self.settings.group_chat_max_messages,
             )
 
-        full_thinking = "\n".join(session.thinking_logs)
-        self.repo.record_chat_message(
-            conversation_id=conv_id,
-            question=query,
-            answer=final_answer,
-            thinking=full_thinking,
-            result_sets=session.result_sets or None,
-            charts=session.charts or None,
-            incident_id=clean_incident,
-        )
+            # Prefetch group messages for field-situation queries when incident_id is active
+            if clean_incident and should_prefetch_group_messages(query):
+                with tracer.start_span("command.prefetch_group_messages", kind="internal"):
+                    toolset.query_group_messages(clean_incident)
+                yield AgentEvent("progress", {"step": "prefetch_group_messages", "progress": 20})
 
-        yield AgentEvent(
-            "complete",
-            {
-                "conversation_id": conv_id,
-                "incident_id": clean_incident,
-                "route_tier": route.tier,
-                "scenario_id": session.scenario_id,
-                "thinking": full_thinking,
-                "result_sets": session.result_sets,
-                "charts": session.charts,
-                "group_messages": session.group_messages_result,
-                "upstream_context": session.upstream_context,
-                "progress": 100,
-            },
-        )
+            if self.settings.is_offline:
+                final_answer = yield from self._run_offline_react(
+                    query=query,
+                    route=route,
+                    toolset=toolset,
+                    session=session,
+                    incident_id=clean_incident,
+                )
+            else:
+                final_answer = yield from self._run_live_react(
+                    query=query,
+                    instruction=instruction,
+                    route=route,
+                    toolset=toolset,
+                    session=session,
+                    history=history or [],
+                )
+
+            full_thinking = "\n".join(session.thinking_logs)
+            self.repo.record_chat_message(
+                conversation_id=conv_id,
+                question=query,
+                answer=final_answer,
+                thinking=full_thinking,
+                result_sets=session.result_sets or None,
+                charts=session.charts or None,
+                incident_id=clean_incident,
+            )
+            root_span.set_attributes(
+                {
+                    "route.tier": route.tier,
+                    "route.scenario_id": session.scenario_id,
+                    "command.result_set_count": len(session.result_sets),
+                    "command.chart_count": len(session.charts),
+                }
+            )
+            root_span.set_content_attribute("command.answer", final_answer)
+
+            yield AgentEvent(
+                "complete",
+                {
+                    "trace_id": root_span.trace_id,
+                    "conversation_id": conv_id,
+                    "incident_id": clean_incident,
+                    "route_tier": route.tier,
+                    "scenario_id": session.scenario_id,
+                    "thinking": full_thinking,
+                    "result_sets": session.result_sets,
+                    "charts": session.charts,
+                    "group_messages": session.group_messages_result,
+                    "upstream_context": session.upstream_context,
+                    "progress": 100,
+                },
+            )
 
     async def astream_query(
         self,
@@ -294,109 +331,143 @@ class CommandAgent:
         )
         session_id = uuid.uuid4().hex[:8]
         session = CommandSessionState(session_id=session_id, incident_id=clean_incident)
+        tracer = get_tracer()
 
-        await asyncio.to_thread(
-            self.repo.upsert_conversation,
-            conversation_id=conv_id,
-            first_prompt=query,
-            user_id=user_id,
-            incident_id=clean_incident,
-        )
-
-        route = await asyncio.to_thread(self.router.route, query)
-        if route.scenario is not None:
-            session.scenario_id = route.scenario.id
-            yield AgentEvent(
-                "thinking",
-                {
-                    "text": f"路由命中[{route.tier}]：{route.scenario.name}（{route.scenario.id}）",
-                    "progress": 10,
-                },
-            )
-        else:
-            yield AgentEvent(
-                "thinking",
-                {"text": f"路由进入本地混合知识库兜底（{route.tier}）", "progress": 10},
+        async with tracer.astart_span(
+            "command.query",
+            kind="internal",
+            attributes={
+                "incident_id": clean_incident,
+                "conversation_id": conv_id,
+                "user_id": user_id,
+                "mode": self.settings.mode,
+                "async": True,
+            },
+        ) as root_span:
+            root_span.set_content_attribute("command.query", query)
+            await asyncio.to_thread(
+                self.repo.upsert_conversation,
+                conversation_id=conv_id,
+                first_prompt=query,
+                user_id=user_id,
+                incident_id=clean_incident,
             )
 
-        instruction = self._build_instruction(
-            route=route, session=session, incident_id=clean_incident
-        )
-        toolset = CommandToolset(
-            db_path=self.db_path,
-            scenario_registry=self.scenario_registry,
-            retriever=self.retriever,
-            session=session,
-            max_sql_rows=self.settings.max_sql_rows,
-            group_max_messages=self.settings.group_chat_max_messages,
-        )
+            async with tracer.astart_span("command.route", kind="internal") as route_span:
+                route = await asyncio.to_thread(self.router.route, query)
+                route_span.set_attributes(
+                    {
+                        "route.tier": route.tier,
+                        "route.scenario_id": route.scenario.id if route.scenario else None,
+                    }
+                )
+            if route.scenario is not None:
+                session.scenario_id = route.scenario.id
+                yield AgentEvent(
+                    "thinking",
+                    {
+                        "text": (
+                            f"路由命中[{route.tier}]：{route.scenario.name}"
+                            f"（{route.scenario.id}）"
+                        ),
+                        "progress": 10,
+                    },
+                )
+            else:
+                yield AgentEvent(
+                    "thinking",
+                    {"text": f"路由进入本地混合知识库兜底（{route.tier}）", "progress": 10},
+                )
 
-        if clean_incident and should_prefetch_group_messages(query):
-            await asyncio.to_thread(toolset.query_group_messages, clean_incident)
-            yield AgentEvent("progress", {"step": "prefetch_group_messages", "progress": 20})
+            instruction = self._build_instruction(
+                route=route, session=session, incident_id=clean_incident
+            )
+            toolset = CommandToolset(
+                db_path=self.db_path,
+                scenario_registry=self.scenario_registry,
+                retriever=self.retriever,
+                session=session,
+                max_sql_rows=self.settings.max_sql_rows,
+                group_max_messages=self.settings.group_chat_max_messages,
+            )
 
-        final_answer = ""
-        if self.settings.is_offline:
+            if clean_incident and should_prefetch_group_messages(query):
+                async with tracer.astart_span("command.prefetch_group_messages", kind="internal"):
+                    await asyncio.to_thread(toolset.query_group_messages, clean_incident)
+                yield AgentEvent("progress", {"step": "prefetch_group_messages", "progress": 20})
 
-            def _collect_offline() -> tuple[list[AgentEvent], str]:
-                gen = self._run_offline_react(
+            final_answer = ""
+            if self.settings.is_offline:
+
+                def _collect_offline() -> tuple[list[AgentEvent], str]:
+                    gen = self._run_offline_react(
+                        query=query,
+                        route=route,
+                        toolset=toolset,
+                        session=session,
+                        incident_id=clean_incident,
+                    )
+                    collected: list[AgentEvent] = []
+                    while True:
+                        try:
+                            collected.append(next(gen))
+                        except StopIteration as stop:
+                            return collected, str(stop.value or "")
+
+                offline_events, final_answer = await asyncio.to_thread(_collect_offline)
+                for ev in offline_events:
+                    yield ev
+            else:
+                answer_parts: list[str] = []
+                async for ev in self._arun_live_react(
                     query=query,
+                    instruction=instruction,
                     route=route,
                     toolset=toolset,
                     session=session,
-                    incident_id=clean_incident,
-                )
-                collected: list[AgentEvent] = []
-                while True:
-                    try:
-                        collected.append(next(gen))
-                    except StopIteration as stop:
-                        return collected, str(stop.value or "")
+                    history=history or [],
+                    answer_parts=answer_parts,
+                ):
+                    yield ev
+                final_answer = "".join(answer_parts).strip() or "已完成查询。"
 
-            offline_events, final_answer = await asyncio.to_thread(_collect_offline)
-            for ev in offline_events:
-                yield ev
-        else:
-            answer_parts: list[str] = []
-            async for ev in self._arun_live_react(
-                query=query,
-                instruction=instruction,
-                route=route,
-                toolset=toolset,
-                session=session,
-                history=history or [],
-                answer_parts=answer_parts,
-            ):
-                yield ev
-            final_answer = "".join(answer_parts).strip() or "已完成查询。"
+            full_thinking = "\n".join(session.thinking_logs)
+            await asyncio.to_thread(
+                self.repo.record_chat_message,
+                conversation_id=conv_id,
+                question=query,
+                answer=final_answer,
+                thinking=full_thinking,
+                result_sets=session.result_sets or None,
+                charts=session.charts or None,
+                incident_id=clean_incident,
+            )
+            root_span.set_attributes(
+                {
+                    "route.tier": route.tier,
+                    "route.scenario_id": session.scenario_id,
+                    "command.result_set_count": len(session.result_sets),
+                    "command.chart_count": len(session.charts),
+                }
+            )
+            root_span.set_content_attribute("command.answer", final_answer)
 
-        full_thinking = "\n".join(session.thinking_logs)
-        await asyncio.to_thread(
-            self.repo.record_chat_message,
-            conversation_id=conv_id,
-            question=query,
-            answer=final_answer,
-            thinking=full_thinking,
-            result_sets=session.result_sets or None,
-            charts=session.charts or None,
-            incident_id=clean_incident,
-        )
-
-        yield AgentEvent(
-            "complete",
-            {
-                "conversation_id": conv_id,
-                "incident_id": clean_incident,
-                "route_tier": route.tier,
-                "scenario_id": session.scenario_id,
-                "thinking": full_thinking,
-                "result_sets": session.result_sets,
-                "charts": session.charts,
-                "group_messages": session.group_messages_result,
-                "upstream_context": session.upstream_context,
-                "progress": 100,
-            },
-        )
+            yield AgentEvent(
+                "complete",
+                {
+                    "trace_id": root_span.trace_id,
+                    "conversation_id": conv_id,
+                    "incident_id": clean_incident,
+                    "route_tier": route.tier,
+                    "scenario_id": session.scenario_id,
+                    "thinking": full_thinking,
+                    "result_sets": session.result_sets,
+                    "charts": session.charts,
+                    "group_messages": session.group_messages_result,
+                    "upstream_context": session.upstream_context,
+                    "progress": 100,
+                },
+            )
 
     def ask(
         self,
@@ -433,6 +504,7 @@ class CommandAgent:
             charts=list(complete_data.get("charts") or []),
             group_messages=complete_data.get("group_messages"),
             upstream_context=complete_data.get("upstream_context"),
+            trace_id=complete_data.get("trace_id"),
             events=events,
         )
 
@@ -486,77 +558,89 @@ class CommandAgent:
         tools = toolset.tool_definitions()
         supports_stream = callable(getattr(self.llm_client, "stream_complete", None))
 
+        tracer = get_tracer()
         for step in range(1, max_steps + 1):
-            trimmed = self.trim_hook.trim(messages)
-            progress = min(20 + step * 10, 90)
-            resp: Any = None
-            streamed_content = False
+            with tracer.start_span(
+                "command.react_step",
+                kind="internal",
+                attributes={"react.step": step, "incident_id": session.incident_id},
+            ) as step_span:
+                trimmed = self.trim_hook.trim(messages)
+                progress = min(20 + step * 10, 90)
+                resp: Any = None
+                streamed_content = False
 
-            if supports_stream:
-                for chunk in self.llm_client.stream_complete(
-                    trimmed,
-                    stage="command_react",
-                    tools=tools,
-                    metadata={"step": step, "incident_id": session.incident_id},
-                ):
-                    if chunk.event_type == "reasoning" and chunk.delta:
-                        yield AgentEvent(
-                            "thinking",
-                            {"text": chunk.delta, "delta": True, "progress": progress},
+                if supports_stream:
+                    for chunk in self.llm_client.stream_complete(
+                        trimmed,
+                        stage="command_react",
+                        tools=tools,
+                        metadata={"step": step, "incident_id": session.incident_id},
+                    ):
+                        if chunk.event_type == "reasoning" and chunk.delta:
+                            yield AgentEvent(
+                                "thinking",
+                                {"text": chunk.delta, "delta": True, "progress": progress},
+                            )
+                        elif chunk.event_type == "content" and chunk.delta:
+                            streamed_content = True
+                            yield AgentEvent(
+                                "answer",
+                                {"text": chunk.delta, "delta": True, "progress": 95},
+                            )
+                        elif chunk.event_type == "final":
+                            resp = chunk.response
+                    if resp is None:  # pragma: no cover - defensive
+                        resp = self.llm_client.complete(
+                            trimmed,
+                            stage="command_react",
+                            tools=tools,
+                            metadata={"step": step, "incident_id": session.incident_id},
                         )
-                    elif chunk.event_type == "content" and chunk.delta:
-                        streamed_content = True
-                        yield AgentEvent(
-                            "answer",
-                            {"text": chunk.delta, "delta": True, "progress": 95},
-                        )
-                    elif chunk.event_type == "final":
-                        resp = chunk.response
-                if resp is None:  # pragma: no cover - defensive
+                    if resp.reasoning_content:
+                        session.add_thinking(resp.reasoning_content)
+                else:
                     resp = self.llm_client.complete(
                         trimmed,
                         stage="command_react",
                         tools=tools,
                         metadata={"step": step, "incident_id": session.incident_id},
                     )
-                if resp.reasoning_content:
-                    session.add_thinking(resp.reasoning_content)
-            else:
-                resp = self.llm_client.complete(
-                    trimmed,
-                    stage="command_react",
-                    tools=tools,
-                    metadata={"step": step, "incident_id": session.incident_id},
-                )
-                if resp.reasoning_content:
-                    session.add_thinking(resp.reasoning_content)
-                    yield AgentEvent(
-                        "thinking",
-                        {"text": resp.reasoning_content, "progress": progress},
-                    )
-
-            if resp.tool_calls:
-                if resp.content.strip():
-                    session.add_thinking(resp.content.strip())
-                    if not streamed_content:
+                    if resp.reasoning_content:
+                        session.add_thinking(resp.reasoning_content)
                         yield AgentEvent(
                             "thinking",
-                            {"text": resp.content.strip(), "progress": min(25 + step * 10, 90)},
+                            {"text": resp.reasoning_content, "progress": progress},
                         )
-                messages.append(self._build_assistant_tool_message(resp))
-                for tc in resp.tool_calls:
-                    tool_output = toolset.dispatch(tc.name, tc.arguments)
-                    messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_output})
-                yield AgentEvent(
-                    "progress",
-                    {"step": f"tool_step_{step}", "progress": min(30 + step * 10, 90)},
-                )
-                continue
 
-            final_answer = resp.content.strip() or "已完成查询。"
-            if not streamed_content:
-                yield AgentEvent("answer", {"text": final_answer, "progress": 95})
-            return final_answer
+                step_span.set_attribute("react.tool_call_count", len(resp.tool_calls))
+                if resp.tool_calls:
+                    if resp.content.strip():
+                        session.add_thinking(resp.content.strip())
+                        if not streamed_content:
+                            yield AgentEvent(
+                                "thinking",
+                                {
+                                    "text": resp.content.strip(),
+                                    "progress": min(25 + step * 10, 90),
+                                },
+                            )
+                    messages.append(self._build_assistant_tool_message(resp))
+                    for tc in resp.tool_calls:
+                        tool_output = toolset.dispatch(tc.name, tc.arguments)
+                        messages.append(
+                            {"role": "tool", "tool_call_id": tc.id, "content": tool_output}
+                        )
+                    yield AgentEvent(
+                        "progress",
+                        {"step": f"tool_step_{step}", "progress": min(30 + step * 10, 90)},
+                    )
+                    continue
+
+                final_answer = resp.content.strip() or "已完成查询。"
+                if not streamed_content:
+                    yield AgentEvent("answer", {"text": final_answer, "progress": 95})
+                return final_answer
 
         final_answer = "已达到最大推理步数限制，请细化查询条件后重试。"
         yield AgentEvent("answer", {"text": final_answer, "progress": 95})
@@ -591,79 +675,93 @@ class CommandAgent:
         tools = toolset.tool_definitions()
         supports_astream = callable(getattr(self.llm_client, "astream_complete", None))
 
+        tracer = get_tracer()
         for step in range(1, max_steps + 1):
-            trimmed = self.trim_hook.trim(messages)
-            progress = min(20 + step * 10, 90)
-            resp: Any = None
-            streamed_content = False
+            async with tracer.astart_span(
+                "command.react_step",
+                kind="internal",
+                attributes={"react.step": step, "incident_id": session.incident_id},
+            ) as step_span:
+                trimmed = self.trim_hook.trim(messages)
+                progress = min(20 + step * 10, 90)
+                resp: Any = None
+                streamed_content = False
 
-            if supports_astream:
-                step_content_parts: list[str] = []
-                async for chunk in self.llm_client.astream_complete(
-                    trimmed,
-                    stage="command_react",
-                    tools=tools,
-                    metadata={"step": step, "incident_id": session.incident_id},
-                ):
-                    if chunk.event_type == "reasoning" and chunk.delta:
-                        yield AgentEvent(
-                            "thinking",
-                            {"text": chunk.delta, "delta": True, "progress": progress},
-                        )
-                    elif chunk.event_type == "content" and chunk.delta:
-                        streamed_content = True
-                        step_content_parts.append(chunk.delta)
-                        yield AgentEvent(
-                            "answer",
-                            {"text": chunk.delta, "delta": True, "progress": 95},
-                        )
-                    elif chunk.event_type == "final":
-                        resp = chunk.response
-                if resp is not None and resp.reasoning_content:
-                    session.add_thinking(resp.reasoning_content)
-                if resp is not None and not resp.tool_calls and step_content_parts:
-                    answer_parts.extend(step_content_parts)
-            else:
-                resp = await asyncio.to_thread(
-                    self.llm_client.complete,
-                    trimmed,
-                    stage="command_react",
-                    tools=tools,
-                    metadata={"step": step, "incident_id": session.incident_id},
-                )
-                if resp.reasoning_content:
-                    session.add_thinking(resp.reasoning_content)
-                    yield AgentEvent(
-                        "thinking",
-                        {"text": resp.reasoning_content, "progress": progress},
+                if supports_astream:
+                    step_content_parts: list[str] = []
+                    async for chunk in self.llm_client.astream_complete(
+                        trimmed,
+                        stage="command_react",
+                        tools=tools,
+                        metadata={"step": step, "incident_id": session.incident_id},
+                    ):
+                        if chunk.event_type == "reasoning" and chunk.delta:
+                            yield AgentEvent(
+                                "thinking",
+                                {"text": chunk.delta, "delta": True, "progress": progress},
+                            )
+                        elif chunk.event_type == "content" and chunk.delta:
+                            streamed_content = True
+                            step_content_parts.append(chunk.delta)
+                            yield AgentEvent(
+                                "answer",
+                                {"text": chunk.delta, "delta": True, "progress": 95},
+                            )
+                        elif chunk.event_type == "final":
+                            resp = chunk.response
+                    if resp is not None and resp.reasoning_content:
+                        session.add_thinking(resp.reasoning_content)
+                    if resp is not None and not resp.tool_calls and step_content_parts:
+                        answer_parts.extend(step_content_parts)
+                else:
+                    resp = await asyncio.to_thread(
+                        self.llm_client.complete,
+                        trimmed,
+                        stage="command_react",
+                        tools=tools,
+                        metadata={"step": step, "incident_id": session.incident_id},
                     )
-
-            if resp is None:  # pragma: no cover - defensive
-                break
-
-            if resp.tool_calls:
-                if resp.content.strip():
-                    session.add_thinking(resp.content.strip())
-                    if not streamed_content:
+                    if resp.reasoning_content:
+                        session.add_thinking(resp.reasoning_content)
                         yield AgentEvent(
                             "thinking",
-                            {"text": resp.content.strip(), "progress": min(25 + step * 10, 90)},
+                            {"text": resp.reasoning_content, "progress": progress},
                         )
-                messages.append(self._build_assistant_tool_message(resp))
-                for tc in resp.tool_calls:
-                    tool_output = await asyncio.to_thread(toolset.dispatch, tc.name, tc.arguments)
-                    messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_output})
-                yield AgentEvent(
-                    "progress",
-                    {"step": f"tool_step_{step}", "progress": min(30 + step * 10, 90)},
-                )
-                continue
 
-            final_answer = resp.content.strip() or "已完成查询。"
-            if not streamed_content:
-                answer_parts.append(final_answer)
-                yield AgentEvent("answer", {"text": final_answer, "progress": 95})
-            return
+                if resp is None:  # pragma: no cover - defensive
+                    break
+
+                step_span.set_attribute("react.tool_call_count", len(resp.tool_calls))
+                if resp.tool_calls:
+                    if resp.content.strip():
+                        session.add_thinking(resp.content.strip())
+                        if not streamed_content:
+                            yield AgentEvent(
+                                "thinking",
+                                {
+                                    "text": resp.content.strip(),
+                                    "progress": min(25 + step * 10, 90),
+                                },
+                            )
+                    messages.append(self._build_assistant_tool_message(resp))
+                    for tc in resp.tool_calls:
+                        tool_output = await asyncio.to_thread(
+                            toolset.dispatch, tc.name, tc.arguments
+                        )
+                        messages.append(
+                            {"role": "tool", "tool_call_id": tc.id, "content": tool_output}
+                        )
+                    yield AgentEvent(
+                        "progress",
+                        {"step": f"tool_step_{step}", "progress": min(30 + step * 10, 90)},
+                    )
+                    continue
+
+                final_answer = resp.content.strip() or "已完成查询。"
+                if not streamed_content:
+                    answer_parts.append(final_answer)
+                    yield AgentEvent("answer", {"text": final_answer, "progress": 95})
+                return
 
         fallback = "已达到最大推理步数限制，请细化查询条件后重试。"
         answer_parts.append(fallback)

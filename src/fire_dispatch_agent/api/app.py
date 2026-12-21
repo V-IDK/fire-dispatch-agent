@@ -25,6 +25,7 @@ from fire_dispatch_agent.command.agent import CommandAgent
 from fire_dispatch_agent.command.sql_guard import execute_readonly_sql
 from fire_dispatch_agent.config import Settings, get_settings
 from fire_dispatch_agent.intake.pipeline import run_intake_pipeline
+from fire_dispatch_agent.observability import configure_tracer
 from fire_dispatch_agent.storage.repository import StorageRepository
 from fire_dispatch_agent.storage.sandbox import seed_sandbox
 
@@ -64,6 +65,7 @@ def create_app(
     if auto_seed:
         seed_sandbox(resolved_db)
 
+    tracer = configure_tracer(cfg)
     repo = StorageRepository(resolved_db)
     agent = CommandAgent(settings=cfg, db_path=resolved_db)
 
@@ -84,6 +86,7 @@ def create_app(
     )
     app.state.settings = cfg
     app.state.db_path = resolved_db
+    app.state.tracer = tracer
     app.state.repo = repo
     app.state.agent = agent
 
@@ -115,6 +118,7 @@ def create_app(
             incident_id=str(result["incident_id"]),
             call_id=str(result["call_id"]),
             run_id=result.get("run_id"),
+            trace_id=result.get("trace_id"),
             status=str(result["status"]),
             reused_closed=bool(result.get("reused_closed", False)),
             handoff_status=result.get("handoff_status"),
@@ -198,6 +202,7 @@ def create_app(
             charts=res.charts,
             group_messages=res.group_messages,
             upstream_context=res.upstream_context,
+            trace_id=res.trace_id,
         )
 
     @app.post("/api/chat/stream")
@@ -259,5 +264,20 @@ def create_app(
             deleted=deleted_rows > 0,
             deleted_rows=deleted_rows,
         )
+
+    @app.get("/api/traces")
+    def list_traces(
+        limit: int = Query(default=50, ge=1, le=500),
+        incident_id: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        traces = tracer.store.list_traces(limit=limit, incident_id=incident_id)
+        return {"traces": traces, "count": len(traces)}
+
+    @app.get("/api/traces/{trace_id}")
+    def get_trace_detail(trace_id: str) -> dict[str, Any]:
+        tree = tracer.store.get_trace_tree(trace_id.strip())
+        if tree is None:
+            raise HTTPException(status_code=404, detail=f"Trace {trace_id!r} not found.")
+        return tree
 
     return app
