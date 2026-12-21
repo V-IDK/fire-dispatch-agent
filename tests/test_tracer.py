@@ -355,3 +355,55 @@ def test_use_tracer_isolates_concurrent_tracers_and_bounds_spans_per_trace() -> 
     assert len(store_a.get_spans(root_a.trace_id)) == 3
     assert store_a.get_trace_tree(root_b.trace_id) is None
     assert tracer_b.store.get_trace_tree(root_b.trace_id) is not None
+
+
+def test_llm_reasoning_tokens_and_chars_are_recorded_in_spans_and_trace_summary() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "model": "glm-5.3-flash",
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "reasoning_content": "先逐条核对字段约束再输出",
+                            "content": '{"ok": true}',
+                        }
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 20,
+                    "completion_tokens": 50,
+                    "total_tokens": 70,
+                    "completion_tokens_details": {"reasoning_tokens": 38},
+                },
+            },
+        )
+
+    settings = Settings(
+        _env_file=None,
+        mode="live",
+        llm_base_url="https://mock.local/v1",
+        llm_api_key="mock-key",
+        llm_model="glm-5.3-flash",
+        llm_reasoning_effort="low",
+        llm_retry_base_delay=0.0,
+    )
+    tracer = configure_tracer(settings)
+    client = OpenAICompatibleClient(
+        settings,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    with tracer.start_span("reasoning.probe") as root:
+        parsed = client.complete_json([{"role": "user", "content": "ok?"}], stage="probe_reason")
+    assert parsed == {"ok": True}
+    assert client.ledger.summary()["reasoning_tokens"] == 38
+
+    tree = tracer.store.get_trace_tree(root.trace_id)
+    assert tree is not None
+    assert tree["summary"]["reasoning_tokens"] == 38
+    llm_node = tree["roots"][0]["children"][0]
+    assert llm_node["attributes"]["llm.reasoning_tokens"] == 38
+    assert llm_node["attributes"]["llm.reasoning_chars"] == len("先逐条核对字段约束再输出")
+    assert llm_node["attributes"]["llm.reasoning_effort"] == "low"

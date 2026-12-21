@@ -30,7 +30,11 @@ from fire_dispatch_agent.intake.proposal import (
     prepare_extraction_input,
 )
 from fire_dispatch_agent.intake.speaker_roles import infer_speaker_roles
-from fire_dispatch_agent.knowledge.retriever import LocalHybridRetriever
+from fire_dispatch_agent.knowledge.retriever import (
+    UPSTREAM_ROLES,
+    LocalHybridRetriever,
+    validate_knowledge_queries,
+)
 from fire_dispatch_agent.llm import LLMClient, create_llm_client
 from fire_dispatch_agent.observability import get_tracer
 from fire_dispatch_agent.reporting.renderer import generate_and_persist_initial_report
@@ -210,6 +214,9 @@ def run_intake_pipeline(
                     stage="knowledge_plan",
                     json_schema=KNOWLEDGE_PLANNER_SCHEMA,
                     metadata={"call_id": call_id, "incident_id": incident_id},
+                    post_validator=lambda plan: validate_knowledge_queries(
+                        plan, allowed_roles=UPSTREAM_ROLES
+                    ),
                 )
                 knowledge_json = kb.execute_plan(knowledge_plan, top_k=5)
 
@@ -222,13 +229,24 @@ def run_intake_pipeline(
                     {"role": "system", "content": EXTRACTION_SYSTEM_PROMPT},
                     {"role": "user", "content": json.dumps(model_view, ensure_ascii=False)},
                 ]
+                compiled_holder: dict[str, Any] = {}
+
+                def _validate_and_compile(payload: Any) -> None:
+                    compiled_holder["result"] = compile_extract_rows(payload, compile_context)
+
                 rows_payload = client.complete_json(
                     extract_messages,
                     stage="extraction",
                     json_schema=ROWS_SCHEMA,
                     metadata={"call_id": call_id, "incident_id": incident_id},
+                    post_validator=_validate_and_compile,
                 )
-                proposal_v1, transport_audit = compile_extract_rows(rows_payload, compile_context)
+                if "result" in compiled_holder:
+                    proposal_v1, transport_audit = compiled_holder["result"]
+                else:
+                    proposal_v1, transport_audit = compile_extract_rows(
+                        rows_payload, compile_context
+                    )
                 proposal_v2 = use_turn_ids(proposal_v1, working_task)
                 prop_span.set_attributes(
                     {

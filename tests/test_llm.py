@@ -729,3 +729,103 @@ def test_offline_replay_validates_raw_string_scripted_response_and_rejects_bool_
         client.complete([{"role": "user", "content": "x"}], stage="raw_bad", json_schema=schema)
     assert client.ledger.records()[-1]["status"] == "schema_failed"
     assert client.ledger.records()[-1]["schema_valid"] is False
+
+
+def test_complete_json_self_repairs_post_validator_semantic_error() -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        body = json.loads(request.content.decode("utf-8"))
+        if calls == 1:
+            content = '{"subject_key": "missing_subj"}'
+        else:
+            assert any("declared_subjects" in str(m.get("content", "")) for m in body["messages"])
+            content = '{"subject_key": "subj_1"}'
+        return httpx.Response(
+            200,
+            json={
+                "model": "mock-llm",
+                "choices": [{"message": {"role": "assistant", "content": content}}],
+                "usage": {"prompt_tokens": 8, "completion_tokens": 4, "total_tokens": 12},
+            },
+        )
+
+    settings = Settings(
+        _env_file=None,
+        mode="live",
+        llm_base_url="https://mock.local/v1",
+        llm_api_key="mock-key",
+        llm_model="mock-llm",
+        llm_json_repair_retries=1,
+        llm_retry_base_delay=0.0,
+    )
+    ledger = CallLedger()
+    client = OpenAICompatibleClient(
+        settings,
+        ledger=ledger,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    schema = {
+        "type": "object",
+        "properties": {"subject_key": {"type": "string"}},
+        "required": ["subject_key"],
+        "additionalProperties": False,
+    }
+
+    def _check_semantic(data: dict[str, Any]) -> None:
+        if data["subject_key"] != "subj_1":
+            raise ValueError("unknown subject_key; declared_subjects=['subj_1']")
+
+    parsed = client.complete_json(
+        [{"role": "user", "content": "pick subject"}],
+        stage="semantic_repair",
+        json_schema=schema,
+        post_validator=_check_semantic,
+    )
+    assert parsed == {"subject_key": "subj_1"}
+    assert calls == 2
+    records = ledger.records()
+    assert len(records) == 2
+    assert records[0]["status"] == "schema_failed"
+    assert records[0]["request_id"] == records[1]["request_id"]
+    assert records[1]["status"] == "success"
+
+
+def test_reasoning_effort_included_only_when_configured() -> None:
+    seen: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={
+                "model": "reasoning-m",
+                "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+            },
+        )
+
+    base_kwargs = {
+        "_env_file": None,
+        "mode": "live",
+        "llm_base_url": "https://mock.local/v1",
+        "llm_api_key": "mock-key",
+        "llm_model": "reasoning-m",
+        "llm_retry_base_delay": 0.0,
+    }
+    c_off = OpenAICompatibleClient(
+        Settings(**base_kwargs),
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    c_off.complete([{"role": "user", "content": "hi"}], stage="no_effort")
+
+    c_low = OpenAICompatibleClient(
+        Settings(**base_kwargs, llm_reasoning_effort="low"),
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    c_low.complete([{"role": "user", "content": "hi"}], stage="low_effort")
+
+    assert "reasoning_effort" not in seen[0]
+    assert seen[1]["reasoning_effort"] == "low"

@@ -56,6 +56,13 @@ class Settings(BaseSettings):
     llm_temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     llm_timeout_seconds: float = Field(default=60.0, gt=0.0)
     llm_max_tokens: int = Field(default=4096, ge=1)
+    llm_reasoning_effort: Literal["", "low", "medium", "high", "max"] = Field(
+        default="",
+        description=(
+            "Optional OpenAI-compatible reasoning_effort hint for reasoning models "
+            "(e.g. 'low', 'medium', 'high', 'max'; empty omits the parameter)."
+        ),
+    )
     llm_max_retries: int = Field(default=2, ge=0, le=10)
     llm_retry_base_delay: float = Field(default=0.5, ge=0.0, le=30.0)
     llm_json_mode: Literal["auto", "json_schema", "json_object", "none"] = Field(
@@ -127,6 +134,13 @@ class Settings(BaseSettings):
         default=False,
         description="Capture truncated query/answer/prompt previews in span attributes.",
     )
+
+    @field_validator("llm_ledger_path", "embedding_cache_path", "trace_path", mode="before")
+    @classmethod
+    def _empty_path_to_none(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     @field_validator("llm_base_url", "embedding_base_url", mode="before")
     @classmethod

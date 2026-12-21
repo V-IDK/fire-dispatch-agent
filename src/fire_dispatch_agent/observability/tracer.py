@@ -41,7 +41,9 @@ _ACTIVE_TRACER: contextvars.ContextVar[Tracer | None] = contextvars.ContextVar(
 )
 
 _SENSITIVE_KEY_TOKENS = ("api_key", "apikey", "authorization", "password", "passwd", "secret")
-_ALLOWED_TOKEN_KEYS = frozenset({"input_tokens", "output_tokens", "total_tokens"})
+_ALLOWED_TOKEN_KEYS = frozenset(
+    {"input_tokens", "output_tokens", "reasoning_tokens", "total_tokens"}
+)
 _DEFAULT_MAX_ATTR_CHARS = 500
 
 _BEARER_VALUE_RE = re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}")
@@ -333,6 +335,7 @@ def build_trace_tree(trace_id: str, spans: list[SpanRecord]) -> dict[str, Any]:
     total_tokens = sum(int(sp.attributes.get("llm.total_tokens") or 0) for sp in llm_spans)
     input_tokens = sum(int(sp.attributes.get("llm.input_tokens") or 0) for sp in llm_spans)
     output_tokens = sum(int(sp.attributes.get("llm.output_tokens") or 0) for sp in llm_spans)
+    reasoning_tokens = sum(int(sp.attributes.get("llm.reasoning_tokens") or 0) for sp in llm_spans)
 
     start_iso = min(sp.start_time for sp in spans)
     end_iso = max(sp.end_time for sp in spans)
@@ -361,6 +364,7 @@ def build_trace_tree(trace_id: str, spans: list[SpanRecord]) -> dict[str, Any]:
         "error_count": error_count,
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
+        "reasoning_tokens": reasoning_tokens,
         "total_tokens": total_tokens,
     }
     return {"trace_id": trace_id, "summary": summary, "roots": roots}

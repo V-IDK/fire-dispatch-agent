@@ -384,9 +384,24 @@ EXTRACTION_SYSTEM_PROMPT = (
     "问句、假设和指令不得 ADD 为事实，只能作为 operation=null 的观察项保留。\n"
     "说错更正用 CORRECT；现实变化且有明确时间用 UPDATE_EVENT_STATE。\n"
     "说话人角色严格以 task_input.turns[].role 为准，不改写原话。\n"
-    "当 task_input.initial_report_profile == 'initial_fields.1' 时，优先使用 initial.alarm_time、"
-    "initial.location、initial.incident、initial.trapped_count、initial.injured_count、"
-    "initial.occupancy、initial.dispatch_force、initial.contact、initial.arrival 标注初报直接陈述。"
+    "结构铁律（必须严格满足）：\n"
+    "1. 所有非替换型 claim（ADD 或 operation=null）的 subject_key 必须先在顶层 subjects[] 中声明，"
+    "relation 不能为空；subjects[].evidence_turn_ids 应填写主体首次出现的 turn_id"
+    "（避免晚于引用它的操作）。\n"
+    "2. 仅 CORRECT / UPDATE_EVENT_STATE 的替换 claim 须将 subject_key、relation、scope 设为 null，"
+    "且 target_claim_keys 只能引用前面已通过 ADD/CORRECT/UPDATE_EVENT_STATE 产生的 claim.key。\n"
+    "3. context_required 默认填 false；仅当某条简短回答脱离上文问句无法独立理解时才填 true，"
+    "且此时 evidence_turn_ids 必须同时包含问句与答句至少 2 个不同 turn_id。\n"
+    "4. 所有 evidence_turn_ids 必须逐字使用 task_input.turns[].turn_id；"
+    "knowledge_rule_refs / basis.refs 仅可引用 knowledge.policy_rules[].rule_id，无引用则填 []。\n"
+    "5. 当 task_input.initial_report_profile == 'initial_fields.1' 时，需完整抽取各轮次中实际出现的"
+    "初报要素（relation 使用 initial.alarm_time、initial.location、initial.incident、"
+    "initial.trapped_count、initial.injured_count、initial.occupancy、initial.dispatch_force、"
+    "initial.contact、initial.arrival，以及楼层 incident_floor）：\n"
+    "   - 文本类初报字段的 value_proposal.value 须是所引原话逐字子串（basis.kind='literal'）；\n"
+    "   - 人数类（initial.trapped_count / initial.injured_count）仅在原话提及具体数字时抽取整数，"
+    "不确定的估计（如“好像有2个人”）设 epistemic='uncertain'；未提及则不要抽取。\n"
+    "   - 预计到达（如“几分钟就到”）须设 epistemic='estimated'，绝不当作已到场。"
 )
 
 
@@ -711,9 +726,16 @@ def expand_flat(
         is_rep = key in replacements
         if is_rep:
             if any(claim[field] is not None for field in ("subject_key", "relation", "scope")):
-                raise ValueError("replacement identity fields must be null")
+                raise ValueError(
+                    f"replacement claim {key!r} identity fields (subject_key/relation/scope) "
+                    "must be null"
+                )
         elif claim["subject_key"] not in subjects or claim["relation"] is None:
-            raise ValueError("full claim requires an explicitly declared subject and relation")
+            raise ValueError(
+                f"full claim {key!r} requires an explicitly declared subject_key in subjects[] "
+                f"and non-null relation (got subject_key={claim['subject_key']!r}, "
+                f"relation={claim['relation']!r}, declared_subjects={sorted(subjects)})"
+            )
         selected = _ev(claim["evidence_turn_ids"])
         proposed = claim["value_proposal"]
         record: dict[str, Any] = {

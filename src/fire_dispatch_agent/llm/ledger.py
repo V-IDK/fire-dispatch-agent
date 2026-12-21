@@ -49,6 +49,7 @@ class CallLedger:
         self._failure_count = 0
         self._input_tokens = 0
         self._output_tokens = 0
+        self._reasoning_tokens = 0
         self._total_tokens = 0
         self._corrupt_lines = 0
 
@@ -82,6 +83,7 @@ class CallLedger:
         if isinstance(usage, dict):
             self._input_tokens += int(usage.get("input_tokens") or 0)
             self._output_tokens += int(usage.get("output_tokens") or 0)
+            self._reasoning_tokens += int(usage.get("reasoning_tokens") or 0)
             self._total_tokens += int(usage.get("total_tokens") or 0)
 
     def append(
@@ -107,7 +109,13 @@ class CallLedger:
             "status": status,
             "latency_ms": round(latency_ms, 2),
             "schema_valid": schema_valid,
-            "usage": usage or {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+            "usage": usage
+            or {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "reasoning_tokens": 0,
+                "total_tokens": 0,
+            },
             "error_type": error_type,
             "metadata": metadata or {},
             "recorded_at": datetime.now(UTC).isoformat(),
@@ -131,6 +139,7 @@ class CallLedger:
                 "failure_count": self._failure_count,
                 "input_tokens": self._input_tokens,
                 "output_tokens": self._output_tokens,
+                "reasoning_tokens": self._reasoning_tokens,
                 "total_tokens": self._total_tokens,
                 "corrupt_lines_skipped": self._corrupt_lines,
             }

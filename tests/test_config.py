@@ -78,6 +78,16 @@ def test_settings_hides_api_keys_validates_live_urls_and_project_root_override(
     monkeypatch.setenv("FDA_PROJECT_ROOT", str(tmp_path))
     assert detect_project_root() == tmp_path.resolve()
 
+    blank_paths = Settings(
+        _env_file=None,
+        llm_ledger_path="",
+        embedding_cache_path="  ",
+        trace_path="",
+    )
+    assert blank_paths.llm_ledger_path is None
+    assert blank_paths.embedding_cache_path is None
+    assert blank_paths.trace_path is None
+
 
 def test_layer1_modules_do_not_import_upper_layers() -> None:
     code = (

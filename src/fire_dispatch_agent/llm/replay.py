@@ -11,7 +11,7 @@ import json
 import re
 import time
 import uuid
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
 
 from jsonschema import ValidationError
@@ -164,6 +164,7 @@ class OfflineReplayLLMClient:
             usage = {
                 "input_tokens": max(1, len(user_text) // 4),
                 "output_tokens": max(1, len(content) // 4),
+                "reasoning_tokens": 0,
                 "total_tokens": max(2, (len(user_text) + len(content)) // 4),
             }
             if json_schema is not None:
@@ -206,6 +207,8 @@ class OfflineReplayLLMClient:
                     "llm.schema_valid": schema_valid,
                     "llm.input_tokens": usage["input_tokens"],
                     "llm.output_tokens": usage["output_tokens"],
+                    "llm.reasoning_tokens": usage["reasoning_tokens"],
+                    "llm.reasoning_chars": 0,
                     "llm.total_tokens": usage["total_tokens"],
                 }
             )
@@ -227,6 +230,7 @@ class OfflineReplayLLMClient:
         temperature: float | None = None,
         max_tokens: int | None = None,
         metadata: dict[str, Any] | None = None,
+        post_validator: Callable[[Any], Any] | None = None,
     ) -> Any:
         resp = self.complete(
             messages,
@@ -244,6 +248,8 @@ class OfflineReplayLLMClient:
         )
         if json_schema is not None:
             StrictValidator(json_schema).validate(data)
+        if post_validator is not None:
+            post_validator(data)
         return data
 
     async def acomplete_json(
@@ -255,6 +261,7 @@ class OfflineReplayLLMClient:
         temperature: float | None = None,
         max_tokens: int | None = None,
         metadata: dict[str, Any] | None = None,
+        post_validator: Callable[[Any], Any] | None = None,
     ) -> Any:
         return self.complete_json(
             messages,
@@ -263,6 +270,7 @@ class OfflineReplayLLMClient:
             temperature=temperature,
             max_tokens=max_tokens,
             metadata=metadata,
+            post_validator=post_validator,
         )
 
     def stream_complete(

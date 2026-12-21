@@ -216,6 +216,11 @@ def route_initial_report(
         {"role": "system", "content": ROUTE_SYSTEM_PROMPT},
         {"role": "user", "content": json.dumps(material, ensure_ascii=False)},
     ]
+    route_ctx = {
+        "facts": facts,
+        "categories": INCIDENT_CATEGORIES,
+        "templates": list(REPORT_TEMPLATES),
+    }
     parsed = llm_client.complete_json(
         messages,
         stage="initial_report_route",
@@ -224,11 +229,9 @@ def route_initial_report(
             "call_id": plan["case_ref"].get("call_id"),
             "incident_id": plan["case_ref"].get("incident_id"),
         },
+        post_validator=lambda res: validate_route(res["initial_route"], route_ctx),
     )
-    route = validate_route(
-        parsed["initial_route"],
-        {"facts": facts, "categories": INCIDENT_CATEGORIES, "templates": list(REPORT_TEMPLATES)},
-    )
+    route = validate_route(parsed["initial_route"], route_ctx)
     category = route["category_code"]
     # Smoke/preliminary fire stays labeled "疑似火情" unless confirmed
     name = "疑似火情" if category == "10000" else INCIDENT_CATEGORIES.get(category or "", "待核")

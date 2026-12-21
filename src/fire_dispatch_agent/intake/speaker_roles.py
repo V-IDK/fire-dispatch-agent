@@ -162,6 +162,7 @@ def infer_speaker_roles(
             stage="speaker_roles",
             json_schema=SPEAKER_ROLES_SCHEMA,
             metadata={"call_id": case.get("call_id"), "incident_id": case.get("incident_id")},
+            post_validator=lambda res: validate_role_evidence(res, role_input),
         )
         decisions = validate_role_evidence(raw_result, role_input)
     except Exception as exc:

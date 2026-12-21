@@ -17,7 +17,7 @@ import re
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
@@ -75,7 +75,12 @@ class LLMResponse:
     tool_calls: list[ToolCallRequest] = field(default_factory=list)
     parsed_json: Any = None
     usage: dict[str, int] = field(
-        default_factory=lambda: {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+        default_factory=lambda: {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "reasoning_tokens": 0,
+            "total_tokens": 0,
+        }
     )
     model: str = ""
     latency_ms: float = 0.0
@@ -116,6 +121,7 @@ class LLMClient(Protocol):
         temperature: float | None = None,
         max_tokens: int | None = None,
         metadata: dict[str, Any] | None = None,
+        post_validator: Callable[[Any], Any] | None = None,
     ) -> Any: ...
 
     def stream_complete(
@@ -151,6 +157,7 @@ class LLMClient(Protocol):
         temperature: float | None = None,
         max_tokens: int | None = None,
         metadata: dict[str, Any] | None = None,
+        post_validator: Callable[[Any], Any] | None = None,
     ) -> Any: ...
 
     def astream_complete(
@@ -229,9 +236,16 @@ def _is_retryable_status(exc: httpx.HTTPStatusError) -> bool:
 
 def _parse_usage(raw_usage: dict[str, Any] | None) -> dict[str, int]:
     usage = raw_usage or {}
+    details = usage.get("completion_tokens_details")
+    reasoning_tokens = 0
+    if isinstance(details, dict) and details.get("reasoning_tokens") is not None:
+        reasoning_tokens = int(details.get("reasoning_tokens") or 0)
+    elif usage.get("reasoning_tokens") is not None:
+        reasoning_tokens = int(usage.get("reasoning_tokens") or 0)
     return {
         "input_tokens": int(usage.get("prompt_tokens") or 0),
         "output_tokens": int(usage.get("completion_tokens") or 0),
+        "reasoning_tokens": reasoning_tokens,
         "total_tokens": int(usage.get("total_tokens") or 0),
     }
 
@@ -390,6 +404,7 @@ class _StreamAssembler:
         self.usage: dict[str, int] = {
             "input_tokens": 0,
             "output_tokens": 0,
+            "reasoning_tokens": 0,
             "total_tokens": 0,
         }
         self.done = False
@@ -603,6 +618,8 @@ class OpenAICompatibleClient:
             "temperature": (self.settings.llm_temperature if temperature is None else temperature),
             "max_tokens": self.settings.llm_max_tokens if max_tokens is None else max_tokens,
         }
+        if self.settings.llm_reasoning_effort:
+            payload["reasoning_effort"] = self.settings.llm_reasoning_effort
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
@@ -964,8 +981,11 @@ class OpenAICompatibleClient:
             span.set_attributes(
                 {
                     "llm.model": result.model,
+                    "llm.reasoning_effort": self.settings.llm_reasoning_effort or None,
                     "llm.input_tokens": result.usage["input_tokens"],
                     "llm.output_tokens": result.usage["output_tokens"],
+                    "llm.reasoning_tokens": result.usage.get("reasoning_tokens", 0),
+                    "llm.reasoning_chars": len(result.reasoning_content),
                     "llm.total_tokens": result.usage["total_tokens"],
                     "llm.tool_call_count": len(result.tool_calls),
                 }
@@ -1032,8 +1052,11 @@ class OpenAICompatibleClient:
             span.set_attributes(
                 {
                     "llm.model": result.model,
+                    "llm.reasoning_effort": self.settings.llm_reasoning_effort or None,
                     "llm.input_tokens": result.usage["input_tokens"],
                     "llm.output_tokens": result.usage["output_tokens"],
+                    "llm.reasoning_tokens": result.usage.get("reasoning_tokens", 0),
+                    "llm.reasoning_chars": len(result.reasoning_content),
                     "llm.total_tokens": result.usage["total_tokens"],
                     "llm.tool_call_count": len(result.tool_calls),
                 }
@@ -1180,6 +1203,7 @@ class OpenAICompatibleClient:
         temperature: float | None = None,
         max_tokens: int | None = None,
         metadata: dict[str, Any] | None = None,
+        post_validator: Callable[[Any], Any] | None = None,
     ) -> Any:
         validator = StrictValidator(json_schema) if json_schema is not None else None
         work_messages = [dict(m) for m in messages]
@@ -1199,6 +1223,8 @@ class OpenAICompatibleClient:
         ) as span:
             total_in = 0
             total_out = 0
+            total_reason = 0
+            total_reason_chars = 0
             total_tok = 0
             for repair_idx in range(max_repairs + 1):
                 call_meta = dict(metadata or {})
@@ -1217,11 +1243,15 @@ class OpenAICompatibleClient:
                 )
                 total_in += response.usage["input_tokens"]
                 total_out += response.usage["output_tokens"]
+                total_reason += response.usage.get("reasoning_tokens", 0)
+                total_reason_chars += len(response.reasoning_content)
                 total_tok += response.usage["total_tokens"]
                 try:
                     parsed = strict_json_loads(_extract_json_block(response.content))
                     if validator is not None:
                         validator.validate(parsed)
+                    if post_validator is not None:
+                        post_validator(parsed)
                     self.ledger.append(
                         request_id=request_id,
                         attempt_id=attempt_id,
@@ -1236,11 +1266,14 @@ class OpenAICompatibleClient:
                     span.set_attributes(
                         {
                             "llm.model": response.model,
+                            "llm.reasoning_effort": self.settings.llm_reasoning_effort or None,
                             "llm.json_mode": resolved_meta.get("json_mode"),
                             "llm.schema_valid": True if validator is not None else None,
                             "llm.repair_attempts": repair_idx,
                             "llm.input_tokens": total_in,
                             "llm.output_tokens": total_out,
+                            "llm.reasoning_tokens": total_reason,
+                            "llm.reasoning_chars": total_reason_chars,
                             "llm.total_tokens": total_tok,
                         }
                     )
@@ -1270,10 +1303,13 @@ class OpenAICompatibleClient:
                     if repair_idx >= max_repairs:
                         span.set_attributes(
                             {
+                                "llm.reasoning_effort": self.settings.llm_reasoning_effort or None,
                                 "llm.schema_valid": False,
                                 "llm.repair_attempts": repair_idx,
                                 "llm.input_tokens": total_in,
                                 "llm.output_tokens": total_out,
+                                "llm.reasoning_tokens": total_reason,
+                                "llm.reasoning_chars": total_reason_chars,
                                 "llm.total_tokens": total_tok,
                             }
                         )
@@ -1302,6 +1338,7 @@ class OpenAICompatibleClient:
         temperature: float | None = None,
         max_tokens: int | None = None,
         metadata: dict[str, Any] | None = None,
+        post_validator: Callable[[Any], Any] | None = None,
     ) -> Any:
         validator = StrictValidator(json_schema) if json_schema is not None else None
         work_messages = [dict(m) for m in messages]
@@ -1321,6 +1358,8 @@ class OpenAICompatibleClient:
         ) as span:
             total_in = 0
             total_out = 0
+            total_reason = 0
+            total_reason_chars = 0
             total_tok = 0
             for repair_idx in range(max_repairs + 1):
                 call_meta = dict(metadata or {})
@@ -1339,11 +1378,15 @@ class OpenAICompatibleClient:
                 )
                 total_in += response.usage["input_tokens"]
                 total_out += response.usage["output_tokens"]
+                total_reason += response.usage.get("reasoning_tokens", 0)
+                total_reason_chars += len(response.reasoning_content)
                 total_tok += response.usage["total_tokens"]
                 try:
                     parsed = strict_json_loads(_extract_json_block(response.content))
                     if validator is not None:
                         validator.validate(parsed)
+                    if post_validator is not None:
+                        post_validator(parsed)
                     self.ledger.append(
                         request_id=request_id,
                         attempt_id=attempt_id,
@@ -1358,11 +1401,14 @@ class OpenAICompatibleClient:
                     span.set_attributes(
                         {
                             "llm.model": response.model,
+                            "llm.reasoning_effort": self.settings.llm_reasoning_effort or None,
                             "llm.json_mode": resolved_meta.get("json_mode"),
                             "llm.schema_valid": True if validator is not None else None,
                             "llm.repair_attempts": repair_idx,
                             "llm.input_tokens": total_in,
                             "llm.output_tokens": total_out,
+                            "llm.reasoning_tokens": total_reason,
+                            "llm.reasoning_chars": total_reason_chars,
                             "llm.total_tokens": total_tok,
                         }
                     )
@@ -1392,10 +1438,13 @@ class OpenAICompatibleClient:
                     if repair_idx >= max_repairs:
                         span.set_attributes(
                             {
+                                "llm.reasoning_effort": self.settings.llm_reasoning_effort or None,
                                 "llm.schema_valid": False,
                                 "llm.repair_attempts": repair_idx,
                                 "llm.input_tokens": total_in,
                                 "llm.output_tokens": total_out,
+                                "llm.reasoning_tokens": total_reason,
+                                "llm.reasoning_chars": total_reason_chars,
                                 "llm.total_tokens": total_tok,
                             }
                         )
@@ -1509,9 +1558,12 @@ class OpenAICompatibleClient:
                     span.set_attributes(
                         {
                             "llm.model": final_resp.model,
+                            "llm.reasoning_effort": self.settings.llm_reasoning_effort or None,
                             "llm.attempts": attempt,
                             "llm.input_tokens": final_resp.usage["input_tokens"],
                             "llm.output_tokens": final_resp.usage["output_tokens"],
+                            "llm.reasoning_tokens": final_resp.usage.get("reasoning_tokens", 0),
+                            "llm.reasoning_chars": len(final_resp.reasoning_content),
                             "llm.total_tokens": final_resp.usage["total_tokens"],
                             "llm.tool_call_count": len(final_resp.tool_calls),
                         }
@@ -1670,9 +1722,12 @@ class OpenAICompatibleClient:
                     span.set_attributes(
                         {
                             "llm.model": final_resp.model,
+                            "llm.reasoning_effort": self.settings.llm_reasoning_effort or None,
                             "llm.attempts": attempt,
                             "llm.input_tokens": final_resp.usage["input_tokens"],
                             "llm.output_tokens": final_resp.usage["output_tokens"],
+                            "llm.reasoning_tokens": final_resp.usage.get("reasoning_tokens", 0),
+                            "llm.reasoning_chars": len(final_resp.reasoning_content),
                             "llm.total_tokens": final_resp.usage["total_tokens"],
                             "llm.tool_call_count": len(final_resp.tool_calls),
                         }
