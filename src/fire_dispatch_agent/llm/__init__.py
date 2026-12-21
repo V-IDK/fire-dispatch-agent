@@ -9,6 +9,7 @@ from fire_dispatch_agent.llm.gateway import (
     LLMClient,
     LLMResponse,
     OpenAICompatibleClient,
+    StreamChunk,
     ToolCallRequest,
 )
 from fire_dispatch_agent.llm.ledger import CallLedger
@@ -23,9 +24,14 @@ def create_llm_client(
 ) -> LLMClient:
     """Create the appropriate LLM client for `settings.mode` (`offline` or `live`)."""
     cfg = settings or get_settings()
+    resolved_ledger = ledger
+    if resolved_ledger is None and cfg.resolved_llm_ledger_path is not None:
+        resolved_ledger = CallLedger(cfg.resolved_llm_ledger_path)
     if cfg.is_offline:
-        return OfflineReplayLLMClient(ledger=ledger, scripted_responses=scripted_responses)
-    return OpenAICompatibleClient(cfg, ledger=ledger)
+        return OfflineReplayLLMClient(
+            ledger=resolved_ledger, scripted_responses=scripted_responses
+        )
+    return OpenAICompatibleClient(cfg, ledger=resolved_ledger)
 
 
 __all__ = [
@@ -34,6 +40,7 @@ __all__ = [
     "LLMResponse",
     "OfflineReplayLLMClient",
     "OpenAICompatibleClient",
+    "StreamChunk",
     "ToolCallRequest",
     "create_llm_client",
 ]

@@ -40,6 +40,23 @@ class Settings(BaseSettings):
     llm_temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     llm_timeout_seconds: float = Field(default=60.0, gt=0.0)
     llm_max_tokens: int = Field(default=4096, ge=1)
+    llm_max_retries: int = Field(default=2, ge=0, le=10)
+    llm_retry_base_delay: float = Field(default=0.5, ge=0.0, le=30.0)
+    llm_json_mode: Literal["auto", "json_schema", "json_object", "none"] = Field(
+        default="auto",
+        description=(
+            "Structured JSON output strategy: 'auto' tries json_schema then falls back "
+            "to json_object -> none on provider 400/422 errors."
+        ),
+    )
+    llm_json_repair_retries: int = Field(default=1, ge=0, le=5)
+    llm_ledger_path: Path | None = Field(
+        default=None,
+        description=(
+            "Optional JSONL file path for persisting CallLedger records "
+            "(e.g. ./runs/llm_ledger.jsonl). None keeps ledger in-memory."
+        ),
+    )
 
     # Optional OpenAI-compatible Embeddings settings (omitted -> local BM25/lexical hybrid)
     embedding_base_url: str = Field(default="")
@@ -98,6 +115,12 @@ class Settings(BaseSettings):
     @property
     def resolved_sandbox_db(self) -> Path:
         return self.resolve_path(self.sandbox_db)
+
+    @property
+    def resolved_llm_ledger_path(self) -> Path | None:
+        if self.llm_ledger_path is None:
+            return None
+        return self.resolve_path(self.llm_ledger_path)
 
     @property
     def is_offline(self) -> bool:

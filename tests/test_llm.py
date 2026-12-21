@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -114,3 +115,373 @@ def test_factory_defaults_to_offline_replay_client() -> None:
     with pytest.raises(ValueError):
         # Non-JSON content passed to speaker_roles should raise JSONDecodeError (ValueError)
         client.complete_json([{"role": "user", "content": "not-json"}], stage="speaker_roles")
+
+
+def test_complete_json_falls_back_on_400_and_caches_mode() -> None:
+    seen_formats: list[Any] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        rf = body.get("response_format")
+        seen_formats.append(rf)
+        if rf and rf.get("type") == "json_schema":
+            return httpx.Response(
+                400,
+                json={"error": {"message": "response_format type json_schema not supported"}},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "model": "deepseek-compat",
+                "choices": [{"message": {"role": "assistant", "content": '{"ok": true}'}}],
+                "usage": {"prompt_tokens": 8, "completion_tokens": 4, "total_tokens": 12},
+            },
+        )
+
+    settings = Settings(
+        _env_file=None,
+        mode="live",
+        llm_base_url="https://mock.local/v1",
+        llm_api_key="mock-key",
+        llm_model="deepseek-compat",
+        llm_retry_base_delay=0.0,
+    )
+    mock_http = httpx.Client(transport=httpx.MockTransport(handler))
+    client = OpenAICompatibleClient(settings, http_client=mock_http)
+    schema = {
+        "type": "object",
+        "properties": {"ok": {"type": "boolean"}},
+        "required": ["ok"],
+        "additionalProperties": False,
+    }
+
+    first = client.complete_json(
+        [{"role": "user", "content": "check"}], stage="fallback_test", json_schema=schema
+    )
+    assert first == {"ok": True}
+    assert seen_formats[0]["type"] == "json_schema"
+    assert seen_formats[1] == {"type": "json_object"}
+
+    # Second call reuses cached json_object mode without hitting 400 again
+    second = client.complete_json(
+        [{"role": "user", "content": "check 2"}], stage="fallback_test", json_schema=schema
+    )
+    assert second == {"ok": True}
+    assert len(seen_formats) == 3
+    assert seen_formats[2] == {"type": "json_object"}
+
+
+def test_complete_json_self_repairs_schema_validation_failure() -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        body = json.loads(request.content.decode("utf-8"))
+        if calls == 1:
+            # Missing required "count" field triggers local schema validation error
+            content = '```json\n{"ok": true}\n```'
+        else:
+            # Repair prompt must have been appended
+            assert any("校验" in str(m.get("content", "")) for m in body["messages"])
+            content = '{"ok": true, "count": 3}'
+        return httpx.Response(
+            200,
+            json={
+                "model": "mock-llm",
+                "choices": [{"message": {"role": "assistant", "content": content}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            },
+        )
+
+    settings = Settings(
+        _env_file=None,
+        mode="live",
+        llm_base_url="https://mock.local/v1",
+        llm_api_key="mock-key",
+        llm_model="mock-llm",
+        llm_json_repair_retries=1,
+        llm_retry_base_delay=0.0,
+    )
+    client = OpenAICompatibleClient(
+        settings, http_client=httpx.Client(transport=httpx.MockTransport(handler))
+    )
+    schema = {
+        "type": "object",
+        "properties": {"ok": {"type": "boolean"}, "count": {"type": "integer"}},
+        "required": ["ok", "count"],
+        "additionalProperties": False,
+    }
+    parsed = client.complete_json(
+        [{"role": "user", "content": "need json"}], stage="repair_test", json_schema=schema
+    )
+    assert parsed == {"ok": True, "count": 3}
+    assert calls == 2
+    records = client.ledger.records()
+    assert len(records) == 2
+    assert records[0]["status"] == "schema_failed"
+    assert records[0]["schema_valid"] is False
+    assert records[0]["error_type"] == "ValidationError"
+    assert records[1]["status"] == "success"
+    assert records[1]["schema_valid"] is True
+
+
+def test_ledger_marks_schema_failure_and_supports_configured_jsonl_persistence(
+    tmp_path: Path,
+) -> None:
+    def bad_json_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "model": "mock-llm",
+                "choices": [{"message": {"role": "assistant", "content": "not valid json"}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8},
+            },
+        )
+
+    ledger_file = tmp_path / "llm_ledger.jsonl"
+    settings = Settings(
+        _env_file=None,
+        mode="live",
+        llm_base_url="https://mock.local/v1",
+        llm_api_key="mock-key",
+        llm_model="mock-llm",
+        llm_json_repair_retries=0,
+        llm_retry_base_delay=0.0,
+        llm_ledger_path=ledger_file,
+    )
+    client = OpenAICompatibleClient(
+        settings,
+        ledger=CallLedger(ledger_file),
+        http_client=httpx.Client(transport=httpx.MockTransport(bad_json_handler)),
+    )
+    with pytest.raises(ValueError):
+        client.complete_json([{"role": "user", "content": "hi"}], stage="bad_json")
+
+    reloaded = CallLedger(ledger_file)
+    summary = reloaded.summary()
+    assert summary["attempt_count"] == 1
+    assert summary["success_count"] == 0
+    assert summary["failure_count"] == 1
+    assert reloaded.records()[0]["status"] == "schema_failed"
+    assert reloaded.records()[0]["schema_valid"] is False
+
+    # Factory wires `llm_ledger_path` automatically when configured
+    offline_settings = Settings(
+        _env_file=None,
+        mode="offline",
+        llm_ledger_path=tmp_path / "factory_ledger.jsonl",
+    )
+    factory_client = create_llm_client(offline_settings)
+    factory_client.complete([{"role": "user", "content": "ping"}], stage="generic")
+    assert (tmp_path / "factory_ledger.jsonl").is_file()
+    assert CallLedger(tmp_path / "factory_ledger.jsonl").summary()["success_count"] == 1
+
+
+def test_transient_retries_on_429_and_timeout_but_not_on_401() -> None:
+    attempts = 0
+
+    def flaky_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise httpx.ReadTimeout("simulated timeout", request=request)
+        if attempts == 2:
+            return httpx.Response(429, headers={"Retry-After": "1"}, text="rate limited")
+        return httpx.Response(
+            200,
+            json={
+                "model": "mock-llm",
+                "choices": [{"message": {"role": "assistant", "content": "recovered"}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8},
+            },
+        )
+
+    settings = Settings(
+        _env_file=None,
+        mode="live",
+        llm_base_url="https://mock.local/v1",
+        llm_api_key="mock-key",
+        llm_model="mock-llm",
+        llm_max_retries=2,
+        llm_retry_base_delay=0.0,
+    )
+    ledger = CallLedger()
+    client = OpenAICompatibleClient(
+        settings,
+        ledger=ledger,
+        http_client=httpx.Client(transport=httpx.MockTransport(flaky_handler)),
+    )
+    resp = client.complete([{"role": "user", "content": "hi"}], stage="retry_test")
+    assert resp.content == "recovered"
+    assert attempts == 3
+    assert ledger.summary()["failure_count"] == 2
+    assert ledger.summary()["success_count"] == 1
+
+    # 401 Unauthorized must fail immediately without retry
+    auth_attempts = 0
+
+    def auth_fail_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal auth_attempts
+        auth_attempts += 1
+        return httpx.Response(401, text="invalid api key")
+
+    auth_client = OpenAICompatibleClient(
+        settings,
+        http_client=httpx.Client(transport=httpx.MockTransport(auth_fail_handler)),
+    )
+    with pytest.raises(httpx.HTTPStatusError):
+        auth_client.complete([{"role": "user", "content": "hi"}], stage="auth_fail")
+    assert auth_attempts == 1
+
+
+def test_connection_pool_reuse_and_retry_delay_helper() -> None:
+    from fire_dispatch_agent.llm.gateway import _compute_retry_delay
+
+    settings = Settings(_env_file=None, mode="live", llm_base_url="https://mock.local/v1")
+    with OpenAICompatibleClient(settings) as client:
+        pool_a = client._get_http_client()
+        pool_b = client._get_http_client()
+        assert pool_a is pool_b
+    assert client._http is None
+
+    # Retry-After header takes precedence over base delay (capped at 30s)
+    resp_429 = httpx.Response(429, headers={"Retry-After": "3"})
+    assert _compute_retry_delay(1, 0.5, resp_429) == 3.0
+    assert _compute_retry_delay(1, 0.0, resp_429) == 0.0
+
+
+def test_stream_complete_parses_reasoning_content_and_tool_calls() -> None:
+    frames = [
+        {"model": "stream-m", "choices": [{"delta": {"reasoning_content": "先查"}}]},
+        {"choices": [{"delta": {"reasoning_content": "数据"}}]},
+        {
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "tc_9",
+                                "function": {"name": "exec", "arguments": '{"sql'},
+                            }
+                        ]
+                    }
+                }
+            ]
+        },
+        {
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "function": {
+                                    "name": "ute_sql",
+                                    "arguments": '_id":"fire-region"}',
+                                },
+                            }
+                        ]
+                    }
+                }
+            ]
+        },
+        {
+            "choices": [],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 7, "total_tokens": 19},
+        },
+    ]
+    sse_stream = (
+        "\n".join(f"data: {json.dumps(f, ensure_ascii=False)}" for f in frames)
+        + "\ndata: [DONE]\n"
+    )
+
+    seen_payloads: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_payloads.append(body)
+        # First request has stream_options -> return 400 to test automatic fallback!
+        if "stream_options" in body:
+            return httpx.Response(400, text="stream_options unsupported")
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=sse_stream.encode("utf-8"),
+        )
+
+    settings = Settings(
+        _env_file=None,
+        mode="live",
+        llm_base_url="https://mock.local/v1",
+        llm_api_key="mock-key",
+        llm_model="stream-m",
+        llm_max_retries=0,
+        llm_retry_base_delay=0.0,
+    )
+    client = OpenAICompatibleClient(
+        settings, http_client=httpx.Client(transport=httpx.MockTransport(handler))
+    )
+    chunks = list(client.stream_complete([{"role": "user", "content": "trend"}], stage="stream"))
+    reasoning = "".join(c.delta for c in chunks if c.event_type == "reasoning")
+    final_chunk = chunks[-1]
+
+    assert len(seen_payloads) == 2
+    assert "stream_options" in seen_payloads[0]
+    assert "stream_options" not in seen_payloads[1]
+    assert reasoning == "先查数据"
+    assert final_chunk.event_type == "final"
+    assert final_chunk.response is not None
+    assert final_chunk.response.usage["total_tokens"] == 19
+    assert len(final_chunk.response.tool_calls) == 1
+    assert final_chunk.response.tool_calls[0].id == "tc_9"
+    assert final_chunk.response.tool_calls[0].name == "execute_sql"
+    assert final_chunk.response.tool_calls[0].arguments == {"sql_id": "fire-region"}
+
+
+@pytest.mark.asyncio
+async def test_astream_complete_streams_token_deltas_asynchronously() -> None:
+    frames = [
+        {"model": "async-m", "choices": [{"delta": {"content": "高新区"}}]},
+        {"choices": [{"delta": {"content": "火灾最多。"}}]},
+        {
+            "choices": [],
+            "usage": {"prompt_tokens": 6, "completion_tokens": 4, "total_tokens": 10},
+        },
+    ]
+    sse_stream = (
+        "\n".join(f"data: {json.dumps(f, ensure_ascii=False)}" for f in frames)
+        + "\ndata: [DONE]\n"
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=sse_stream.encode("utf-8"),
+        )
+
+    settings = Settings(
+        _env_file=None,
+        mode="live",
+        llm_base_url="https://mock.local/v1",
+        llm_api_key="mock-key",
+        llm_model="async-m",
+        llm_retry_base_delay=0.0,
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as ahttp:
+        client = OpenAICompatibleClient(settings, async_http_client=ahttp)
+        chunks = [
+            c
+            async for c in client.astream_complete(
+                [{"role": "user", "content": "hi"}], stage="async_stream"
+            )
+        ]
+
+    content_deltas = [c.delta for c in chunks if c.event_type == "content"]
+    assert content_deltas == ["高新区", "火灾最多。"]
+    assert chunks[-1].event_type == "final"
+    assert chunks[-1].response is not None
+    assert chunks[-1].response.content == "高新区火灾最多。"
+    assert chunks[-1].response.usage["total_tokens"] == 10

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
@@ -201,10 +201,10 @@ def create_app(
         )
 
     @app.post("/api/chat/stream")
-    def chat_stream(req: ChatRequest) -> StreamingResponse:
-        def event_generator() -> Iterator[str]:
+    async def chat_stream(req: ChatRequest) -> StreamingResponse:
+        async def event_generator() -> AsyncIterator[str]:
             try:
-                for ev in agent.stream_query(
+                async for ev in agent.astream_query(
                     req.query,
                     incident_id=req.incident_id,
                     conversation_id=req.conversation_id,

@@ -181,3 +181,95 @@ def test_api_chat_stream_sse_and_conversations_lifecycle(tmp_path: Path) -> None
     assert compat_del.status_code == 200
     assert compat_del.json()["deleted"] is True
     assert client.get("/api/conversations").json()["count"] == 0
+
+
+def test_api_live_chat_stream_emits_true_token_level_sse_deltas(tmp_path: Path) -> None:
+    import httpx
+
+    from fire_dispatch_agent.llm import OpenAICompatibleClient
+
+    turn_idx = 0
+
+    def _to_sse(frames: list[dict[str, Any]]) -> bytes:
+        body = (
+            "\n".join(f"data: {json.dumps(f, ensure_ascii=False)}" for f in frames)
+            + "\ndata: [DONE]\n"
+        )
+        return body.encode("utf-8")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal turn_idx
+        turn_idx += 1
+        if turn_idx == 1:
+            frames: list[dict[str, Any]] = [
+                {
+                    "model": "live-stream",
+                    "choices": [{"delta": {"reasoning_content": "先查高发区域"}}],
+                },
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "tc_live_1",
+                                        "function": {
+                                            "name": "execute_sql",
+                                            "arguments": '{"sql_id":"fire-region"}',
+                                        },
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+            ]
+        else:
+            frames = [
+                {"model": "live-stream", "choices": [{"delta": {"content": "近三年"}}]},
+                {"choices": [{"delta": {"content": "高新区火灾最多。"}}]},
+                {
+                    "choices": [],
+                    "usage": {
+                        "prompt_tokens": 20,
+                        "completion_tokens": 9,
+                        "total_tokens": 29,
+                    },
+                },
+            ]
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_to_sse(frames),
+        )
+
+    db_path = tmp_path / "api_live_sse.sqlite3"
+    settings = Settings(
+        _env_file=None,
+        mode="live",
+        llm_base_url="https://mock.local/v1",
+        llm_api_key="mock-key",
+        llm_model="live-stream",
+        llm_retry_base_delay=0.0,
+        sandbox_db=db_path,
+    )
+    app = create_app(settings=settings, db_path=db_path, auto_seed=True)
+    app.state.agent.llm_client = OpenAICompatibleClient(
+        settings,
+        async_http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    client = TestClient(app)
+
+    sse_resp = client.post(
+        "/api/chat/stream",
+        json={"query": "研判近三年火灾高发区域分布", "user_id": "cmd_live"},
+    )
+    assert sse_resp.status_code == 200
+    events = _parse_sse_stream(sse_resp.text)
+    answer_chunks = [data for name, data in events if name == "answer"]
+    assert [c["text"] for c in answer_chunks] == ["近三年", "高新区火灾最多。"]
+    assert all(c.get("delta") is True for c in answer_chunks)
+    complete_data = events[-1][1]
+    assert len(complete_data["result_sets"]) == 1
+    assert complete_data["result_sets"][0]["record_count"] == 6

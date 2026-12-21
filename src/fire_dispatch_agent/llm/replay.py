@@ -11,11 +11,12 @@ import json
 import re
 import time
 import uuid
+from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
-from jsonschema import Draft202012Validator
+from jsonschema import Draft202012Validator, ValidationError
 
-from fire_dispatch_agent.llm.gateway import LLMResponse
+from fire_dispatch_agent.llm.gateway import LLMResponse, StreamChunk
 from fire_dispatch_agent.llm.ledger import CallLedger
 
 _CHINESE_NUMS = {
@@ -143,16 +144,32 @@ class OfflineReplayLLMClient:
             parsed = None
 
         schema_valid: bool | None = None
-        if json_schema is not None and parsed is not None:
-            Draft202012Validator(json_schema).validate(parsed)
-            schema_valid = True
-
-        elapsed = (time.perf_counter() - started) * 1000.0
         usage = {
             "input_tokens": max(1, len(user_text) // 4),
             "output_tokens": max(1, len(content) // 4),
             "total_tokens": max(2, (len(user_text) + len(content)) // 4),
         }
+        if json_schema is not None and parsed is not None:
+            try:
+                Draft202012Validator(json_schema).validate(parsed)
+                schema_valid = True
+            except ValidationError as exc:
+                elapsed = (time.perf_counter() - started) * 1000.0
+                self.ledger.append(
+                    request_id=request_id,
+                    attempt_id=attempt_id,
+                    stage=stage,
+                    model=self.model_name,
+                    status="schema_failed",
+                    latency_ms=elapsed,
+                    schema_valid=False,
+                    usage=usage,
+                    error_type=type(exc).__name__,
+                    metadata=metadata,
+                )
+                raise
+
+        elapsed = (time.perf_counter() - started) * 1000.0
         self.ledger.append(
             request_id=request_id,
             attempt_id=attempt_id,
@@ -195,6 +212,73 @@ class OfflineReplayLLMClient:
         if json_schema is not None:
             Draft202012Validator(json_schema).validate(data)
         return data
+
+    def stream_complete(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        stage: str = "generic",
+        tools: list[dict[str, Any]] | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> Iterator[StreamChunk]:
+        resp = self.complete(
+            messages,
+            stage=stage,
+            tools=tools,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            metadata=metadata,
+        )
+        if resp.reasoning_content:
+            yield StreamChunk(event_type="reasoning", delta=resp.reasoning_content)
+        if resp.content:
+            yield StreamChunk(event_type="content", delta=resp.content)
+        yield StreamChunk(event_type="final", response=resp)
+
+    async def acomplete(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        stage: str = "generic",
+        tools: list[dict[str, Any]] | None = None,
+        json_schema: dict[str, Any] | None = None,
+        json_object: bool = False,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> LLMResponse:
+        return self.complete(
+            messages,
+            stage=stage,
+            tools=tools,
+            json_schema=json_schema,
+            json_object=json_object,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            metadata=metadata,
+        )
+
+    async def astream_complete(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        stage: str = "generic",
+        tools: list[dict[str, Any]] | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> AsyncIterator[StreamChunk]:
+        for chunk in self.stream_complete(
+            messages,
+            stage=stage,
+            tools=tools,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            metadata=metadata,
+        ):
+            yield chunk
 
     def embed(self, texts: list[str]) -> list[list[float]] | None:
         return None
