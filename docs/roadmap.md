@@ -11,7 +11,7 @@
 | **Active Phase** | Completed v0.1 Baseline (Phases 0–4 Verified) |
 | **Completed Phases** | Phase 0, Phase 1, Phase 2, Phase 3, Phase 4 |
 | **Next Recommended Task** | Future Backlog — Optional local ASR (`faster-whisper`) + speaker diarization (`sherpa-onnx`) runtime plugin |
-| **Last Updated** | 2026-12-20 |
+| **Last Updated** | 2026-12-21 |
 
 ---
 

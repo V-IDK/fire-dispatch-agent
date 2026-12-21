@@ -154,11 +154,13 @@ flowchart LR
 | `GET /health` | Health status, active mode (`offline` / `live`), version, and DB path |
 | `POST /api/intake` | Run full upstream intake (`task_input` → role guard → RAG → admission → `T001`/`T005` report) |
 | `GET /api/incidents/{incident_id}` | Combined dossier: upstream 3-col view + initial report + sandbox incident + units + field updates + group chat |
-| `POST /api/chat/stream` | SSE stream emitting `thinking`, `progress`, `answer`, `complete` (with `result_sets`, `charts`, `group_messages`, `upstream_context`), and `error` |
-| `POST /api/chat` | Synchronous JSON command Q&A endpoint |
+| `POST /api/chat/stream` | Async SSE stream emitting `thinking`, `progress`, token-level `answer` deltas, `complete` (with `trace_id`, `result_sets`, `charts`, `group_messages`, `upstream_context`), and `error` |
+| `POST /api/chat` | Synchronous JSON command Q&A endpoint (returns `trace_id`) |
 | `GET /api/conversations` | List persisted command conversations (filterable by `user_id`) |
 | `GET /api/conversations/{id}/messages` | Retrieve message history including structured tables and charts |
 | `DELETE /api/conversations/{id}` | Delete a conversation and its messages (compat: `POST /api/conversations/delete`) |
+| `GET /api/traces` | List recent in-memory execution traces (filterable by `incident_id` and `limit`) |
+| `GET /api/traces/{trace_id}` | Inspect the full nested parent-child span tree and token/latency summary for a trace |
 
 For detailed module boundaries, engineering specifications, and progress tracking, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/roadmap.md](docs/roadmap.md).
 
@@ -182,17 +184,18 @@ fire-dispatch-agent/
 │   ├── A_v2/                # Strict JSON Schema contracts for intake, admission & reporting
 │   └── admission/           # Extraction proposal v1 contract schema
 ├── src/fire_dispatch_agent/
-│   ├── config.py            # Typed .env settings (offline / live modes)
-│   ├── llm/                 # OpenAI-compatible gateway, structured output, call ledger, offline mock
-│   ├── knowledge/           # Pure-Python local hybrid retriever (BM25 + optional embeddings)
+│   ├── config.py            # Typed .env settings (offline / live, retries, caching & tracing)
+│   ├── llm/                 # OpenAI gateway (pooling, retries, JSON fallback, SSE stream), ledger & mock
+│   ├── knowledge/           # Pure-Python dual BM25+vector retriever, disk embedding cache & chunking
+│   ├── observability/       # Cross-cutting contextvars span tracer, JSONL export & optional OTel bridge
 │   ├── storage/             # Unified SQLite hub keyed by incident_id (ledger + sandbox + group chat)
 │   ├── intake/              # Audio prep, speaker-role adjudicator, proposal compiler & pipeline
 │   ├── admission/           # Character-level evidence verifier, 7-op DAG engine, 3-column projector
 │   ├── reporting/           # Numeric/district verifier & T001/T005 Markdown report renderer
 │   ├── command/             # 3-tier router, SKILL slicer, sqlId catalog, AST SQL guard, ReAct agent
-│   ├── api/                 # FastAPI + SSE streaming server
+│   ├── api/                 # FastAPI + async SSE streaming & trace inspection server
 │   └── cli.py               # Unified CLI (`fda seed`, `fda replay`, `fda intake`, `fda chat`, `fda serve`)
-└── tests/                   # 82 offline invariant, API/SSE, CLI, router, SQL-safety & benchmark tests
+└── tests/                   # 97 offline invariant, API/SSE, tracer, CLI, router, SQL-safety & benchmark tests
 ```
 
 ---
