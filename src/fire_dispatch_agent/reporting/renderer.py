@@ -340,7 +340,7 @@ def generate_and_persist_initial_report(
         fact_plan=plan,
         review_checks=plan["review_checks"],
     )
-    return {
+    report_payload = {
         "report_id": report_id,
         "incident_id": case["incident_id"],
         "call_id": case["call_id"],
@@ -349,3 +349,10 @@ def generate_and_persist_initial_report(
         "review_checks": plan["review_checks"],
         "markdown": markdown,
     }
+    repo.upsert_incident_from_upstream(
+        incident_id=case["incident_id"],
+        call_id=case["call_id"],
+        view=view,
+        report=report_payload,
+    )
+    return report_payload

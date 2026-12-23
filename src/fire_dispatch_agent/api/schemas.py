@@ -73,6 +73,7 @@ class ChatResponse(BaseModel):
     charts: list[dict[str, Any]] = Field(default_factory=list)
     group_messages: dict[str, Any] | None = None
     upstream_context: dict[str, Any] | None = None
+    situation_timeline: dict[str, Any] | None = None
     trace_id: str | None = None
 
 

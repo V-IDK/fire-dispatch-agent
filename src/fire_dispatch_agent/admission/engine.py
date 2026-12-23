@@ -754,6 +754,11 @@ def admit_proposal(
         state_version=replayed_state["state_version"],
         view=view,
     )
+    repo.upsert_incident_from_upstream(
+        incident_id=incident_id,
+        call_id=call_id,
+        view=view,
+    )
 
     receipt = {
         "schema_version": "admission_receipt.1",

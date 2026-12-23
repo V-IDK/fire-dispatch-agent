@@ -5,6 +5,7 @@ from fire_dispatch_agent.command.agent import (
     CommandAgent,
     CommandResponse,
     should_prefetch_group_messages,
+    should_prefetch_situation_context,
 )
 from fire_dispatch_agent.command.memory import MessageTrimHook
 from fire_dispatch_agent.command.router import (
@@ -69,6 +70,7 @@ __all__ = [
     "normalize_query",
     "render_rows_as_markdown",
     "should_prefetch_group_messages",
+    "should_prefetch_situation_context",
     "split_markdown_sections",
     "statement_spans",
     "strip_leading_comments",

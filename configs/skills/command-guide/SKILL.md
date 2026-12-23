@@ -9,7 +9,7 @@ phase: guide
 本指南按「## 章节」与「### 问 N」组织，每条 SQL 均由系统自动标注 `-- sqlId: <编号>`，调用 `execute_sql` 时优先传 `sql_id` 而非手写 SQL。
 
 1. 只允许单条只读 `SELECT` / `WITH ... SELECT` 查询（`sqlglot` AST 强校验）。
-2. 当前警情上下文参数为 `@incident_id`；涉及现场态势、最新反馈或警情概况时自动融合未撤回群消息与上游接警核实结果。
+2. 当前警情上下文参数为 `@incident_id`；涉及现场态势、最新反馈或警情概况时调用 `get_incident_situation_timeline` 与 `get_upstream_incident_context` 按统一时间线自动融合全部来电通话（含未封板视图）、现场正式反馈与未撤回群消息。
 3. 未提及或 `NULL` 的被困/伤亡数字严禁补写为 `0`。
 4. 数据存在「类别维度 + 数值指标」关系时调用 `submit_charts` 输出柱状图/折线图/饼图。
 
@@ -73,7 +73,7 @@ ORDER BY reported_at DESC, update_id DESC;
 ### 问 1：当前这起警情是什么情况？
 典型问法：这起警情现在什么情况／当前警情概况如何／现场最新进展是什么／现场现在处于什么阶段
 
-回答要点：融合上游接警视图、公共块A/B/C以及群消息，概括时间、地址、现象、人员状态、已调力量与现场最新进展。
+回答要点：调用 `get_incident_situation_timeline` 融合全部上游接警通话视图（含多通来电及未封板视图）、公共块A/B/C以及群消息，按时间线并标明信源核实级别（caller_unverified / group_live / field_confirmed）概括时间、地址、现象、人员状态、已调力量与现场最新进展。
 
 ```sql
 SELECT i.incident_id AS 警情ID, i.incident_name AS 警情名称, i.address AS 事发地址,

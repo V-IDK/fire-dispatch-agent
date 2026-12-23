@@ -6,7 +6,7 @@ import json
 import sqlite3
 import time
 from copy import deepcopy
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -14,9 +14,125 @@ from fire_dispatch_agent.admission.contracts import canonical_hash, json_dumps_c
 from fire_dispatch_agent.admission.errors import AdmissionError, StateConflictError
 from fire_dispatch_agent.storage.db import get_connection, init_database
 
+DEFAULT_LOCAL_TZ = timezone(timedelta(hours=8))
+UPSTREAM_INCIDENT_STATUS = "已接警待到场"
+_PLACEHOLDER_VALUES = frozenset({"", "待核", "待核实", "未取得", "00000", "接警待核警情"})
+
 
 def _utc_now() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def normalize_timestamp(
+    raw: Any,
+    *,
+    default_tz: timezone = DEFAULT_LOCAL_TZ,
+) -> tuple[str | None, int | None]:
+    """Normalize ISO-8601 strings, naive local timestamps, or epoch ms/s to (UTC ISO, epoch_ms)."""
+    if raw is None or isinstance(raw, bool):
+        return None, None
+    if isinstance(raw, (int, float)):
+        try:
+            ms = int(raw) if abs(raw) >= 1_000_000_000_000 else int(raw * 1000)
+            dt = datetime.fromtimestamp(ms / 1000.0, tz=UTC)
+            return dt.strftime("%Y-%m-%dT%H:%M:%SZ"), ms
+        except (ValueError, OverflowError, OSError):
+            return None, None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None, None
+        if text.isdigit():
+            return normalize_timestamp(int(text), default_tz=default_tz)
+        iso_candidate = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+        try:
+            dt = datetime.fromisoformat(iso_candidate)
+        except ValueError:
+            return None, None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=default_tz)
+        dt_utc = dt.astimezone(UTC)
+        ms = int(dt_utc.timestamp() * 1000)
+        return dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ"), ms
+    return None, None
+
+
+def _is_placeholder(value: Any) -> bool:
+    return value is None or str(value).strip() in _PLACEHOLDER_VALUES
+
+
+def _first_fact_value(
+    view: dict[str, Any] | None,
+    relations: tuple[str, ...],
+) -> tuple[Any, bool]:
+    """Return `(proposed_value, is_uncertain)` for the first matching relation in a view."""
+    if not isinstance(view, dict):
+        return None, False
+    for bucket, uncertain in (("current_facts", False), ("unresolved_facts", True)):
+        for rel in relations:
+            for fact in view.get(bucket) or []:
+                if fact.get("relation") == rel and fact.get("proposed_value") not in (None, ""):
+                    is_unc = uncertain or fact.get("epistemic") in {"estimated", "uncertain"}
+                    return fact.get("proposed_value"), is_unc
+    return None, False
+
+
+def _summarize_upstream_view(
+    view: dict[str, Any],
+    *,
+    call_id: str,
+    report_meta: dict[str, Any] | None = None,
+) -> str:
+    """Build a concise, anti-hallucination grounded summary for a single upstream call view."""
+    parts: list[str] = []
+    addr, addr_unc = _first_fact_value(view, ("incident_address", "initial.location"))
+    floor, floor_unc = _first_fact_value(view, ("incident_floor",))
+    incident_desc, inc_unc = _first_fact_value(
+        view, ("initial.incident", "observed_phenomenon", "event_type")
+    )
+    trapped, trapped_unc = _first_fact_value(view, ("trapped_count", "initial.trapped_count"))
+
+    if addr:
+        loc_str = str(addr)
+        if floor is not None and f"{floor}楼" not in loc_str and f"{floor}层" not in loc_str:
+            loc_str += f"（{floor}楼{'待核' if floor_unc else ''}）"
+        if addr_unc:
+            loc_str += "（待核）"
+        parts.append(f"地点：{loc_str}")
+    if incident_desc:
+        parts.append(f"反映情况：{incident_desc}{'（待核）' if inc_unc else ''}")
+    if type(trapped) is int:
+        parts.append(f"提及被困：{trapped}人{'（待核）' if trapped_unc else ''}")
+    if report_meta and report_meta.get("category_name"):
+        parts.append(f"初报分类：{report_meta['category_name']}({report_meta['template_id']})")
+
+    if not parts:
+        caller_quotes = [
+            str(ev.get("quote") or "").strip()
+            for ev in view.get("evidence") or []
+            if ev.get("source_kind") == "caller" and ev.get("quote")
+        ]
+        if caller_quotes:
+            parts.append("报警人原话：" + " / ".join(f"「{q}」" for q in caller_quotes[:2]))
+        else:
+            parts.append(f"已登记通话 {call_id} 准入视图（具体要素待核实）")
+    return "；".join(parts)
+
+
+def _summarize_field_update(row: dict[str, Any]) -> str:
+    """Build a concise grounded summary for a formal `field_updates` row (null != 0)."""
+    parts: list[str] = []
+    if row.get("fire_status"):
+        parts.append(f"态势：{row['fire_status']}")
+    trapped = row.get("trapped_count")
+    parts.append("核实被困：待核实" if trapped is None else f"核实被困：{trapped}人")
+    if row.get("rescued_count") is not None:
+        parts.append(f"救出：{row['rescued_count']}人")
+    if row.get("evacuated_count") is not None:
+        parts.append(f"疏散：{row['evacuated_count']}人")
+    if row.get("notes"):
+        parts.append(f"说明：{row['notes']}")
+    return "；".join(parts)
 
 
 def _registry_put(registry: dict[str, dict[str, Any]], record: dict[str, Any], key: str) -> None:
@@ -271,7 +387,7 @@ class StorageRepository:
                 SELECT incident_id, call_id, state_version, view_json, updated_at
                 FROM incident_views
                 WHERE incident_id = ?
-                ORDER BY updated_at DESC
+                ORDER BY updated_at DESC, rowid DESC
                 """,
                 (incident_id,),
             ).fetchall()
@@ -337,7 +453,7 @@ class StorageRepository:
                        fact_plan_json, review_checks_json, created_at
                 FROM incident_reports
                 WHERE incident_id = ?
-                ORDER BY created_at DESC
+                ORDER BY created_at DESC, rowid DESC
                 """,
                 (incident_id,),
             ).fetchall()
@@ -358,6 +474,405 @@ class StorageRepository:
             }
             for row in rows
         ]
+
+    # ------------------------------------------------------------------
+    # Upstream -> Downstream `incidents` Projection & Unified Timeline
+    # ------------------------------------------------------------------
+
+    def get_incident_record(self, incident_id: str) -> dict[str, Any] | None:
+        """Fetch the `incidents` master table row for `incident_id`, if present."""
+        with get_connection(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT * FROM incidents WHERE incident_id = ?",
+                (incident_id,),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_field_updates(self, incident_id: str) -> list[dict[str, Any]]:
+        """Fetch all formal responder `field_updates` rows for `incident_id`."""
+        with get_connection(self.db_path) as conn:
+            rows = conn.execute(
+                """
+                SELECT update_id, incident_id, reported_at, reporter_name, reporter_unit,
+                       update_type, trapped_count, rescued_count, evacuated_count,
+                       civilian_injured_count, civilian_dead_count,
+                       team_injured_count, team_dead_count,
+                       fire_status, burning_material, burning_area_sqm, notes
+                FROM field_updates
+                WHERE incident_id = ?
+                ORDER BY reported_at ASC, rowid ASC
+                """,
+                (incident_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def upsert_incident_from_upstream(
+        self,
+        *,
+        incident_id: str,
+        call_id: str,
+        view: dict[str, Any] | None = None,
+        report: dict[str, Any] | None = None,
+        alarm_time: str | None = None,
+    ) -> dict[str, Any]:
+        """Project a new upstream call/report skeleton into `incidents` without clobbering dispatch.
+
+        - Inserts a new row with status `'已接警待到场'` when `incident_id` is absent from
+          `incidents` so brand-new calls are immediately queryable by downstream SQL.
+        - Preserves pre-existing dispatched/sandbox rows (`status != '已接警待到场'`) and never
+          overwrites dispatch fields (`commander`, `lat`, `lon`, `dispatch_time`, `arrival_time`).
+        - Enriches placeholder fields on upstream-created skeleton rows as richer views or verified
+          reports arrive (strictly respecting district containment & smoke != confirmed fire).
+        """
+        case_ref: dict[str, Any] = {}
+        if isinstance(view, dict) and isinstance(view.get("case_ref"), dict):
+            case_ref = view["case_ref"]
+        elif isinstance(report, dict) and isinstance(report.get("fact_plan"), dict):
+            case_ref = report["fact_plan"].get("case_ref") or {}
+
+        routing: dict[str, Any] = {}
+        if isinstance(report, dict):
+            if isinstance(report.get("routing"), dict):
+                routing = report["routing"]
+            elif isinstance(report.get("fact_plan"), dict) and isinstance(
+                report["fact_plan"].get("routing"), dict
+            ):
+                routing = report["fact_plan"]["routing"]
+
+        alarm_number = str(case_ref.get("police_number") or "").strip() or incident_id
+
+        raw_addr, _ = _first_fact_value(view, ("incident_address", "initial.location"))
+        address = str(raw_addr).strip() if raw_addr else "待核实"
+
+        # District MUST only come from verified report routing (district-in-address checked).
+        verified_district = routing.get("district") or (
+            report.get("district") if isinstance(report, dict) else None
+        )
+        district = str(verified_district).strip() if verified_district else "待核"
+
+        # Category preserves anti-hallucination red lines (smoke -> 疑似火情, never confirmed fire).
+        verified_cat_code = routing.get("category_code") or (
+            report.get("category_code") if isinstance(report, dict) else None
+        )
+        verified_cat_name = routing.get("category_name") or (
+            report.get("category_name") if isinstance(report, dict) else None
+        )
+        if verified_cat_code:
+            category_code = str(verified_cat_code).strip()
+            category_name = str(verified_cat_name or "待核").strip()
+        else:
+            ev_type, ev_unc = _first_fact_value(view, ("event_type",))
+            category_code = "00000"
+            category_name = str(ev_type).strip() if (ev_type and not ev_unc) else "待核"
+
+        incident_desc, _ = _first_fact_value(
+            view, ("initial.incident", "observed_phenomenon", "event_type")
+        )
+        if not _is_placeholder(address):
+            title_core = address[:26]
+            if incident_desc:
+                incident_name = f"{title_core}{str(incident_desc).strip()[:20]}"
+            elif not _is_placeholder(category_name):
+                incident_name = f"{title_core}{category_name}"
+            else:
+                incident_name = f"{title_core}接报警情"
+        elif not _is_placeholder(district) and not _is_placeholder(category_name):
+            incident_name = f"{district}{category_name}"
+        else:
+            incident_name = "接警待核警情"
+
+        summary_core = (
+            _summarize_upstream_view(view, call_id=call_id, report_meta=routing or report)
+            if isinstance(view, dict)
+            else f"上游初报已生成（{category_name}）"
+        )
+        summary = f"[上游接警:{call_id}] {summary_core}"
+        effective_alarm_time = (alarm_time or "").strip() or _utc_now()
+
+        with get_connection(self.db_path) as conn:
+            existing_row = conn.execute(
+                "SELECT * FROM incidents WHERE incident_id = ?",
+                (incident_id,),
+            ).fetchone()
+            if existing_row is None:
+                conn.execute(
+                    """
+                    INSERT INTO incidents (
+                        incident_id, alarm_number, incident_name, address, district,
+                        category_code, category_name, alarm_level, status, summary,
+                        alarm_time
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        incident_id,
+                        alarm_number,
+                        incident_name,
+                        address,
+                        district,
+                        category_code,
+                        category_name,
+                        1,
+                        UPSTREAM_INCIDENT_STATUS,
+                        summary,
+                        effective_alarm_time,
+                    ),
+                )
+                conn.commit()
+                return {"action": "inserted", "incident_id": incident_id}
+
+            existing = dict(existing_row)
+            if existing.get("status") != UPSTREAM_INCIDENT_STATUS:
+                # Preserve pre-existing dispatched/sandbox rows; only fill placeholder columns.
+                updates: dict[str, Any] = {}
+                for col, candidate in (
+                    ("address", address),
+                    ("district", district),
+                    ("category_code", category_code),
+                    ("category_name", category_name),
+                    ("incident_name", incident_name),
+                    ("summary", summary),
+                ):
+                    if _is_placeholder(existing.get(col)) and not _is_placeholder(candidate):
+                        updates[col] = candidate
+                if updates:
+                    set_clause = ", ".join(f"{col} = ?" for col in updates)
+                    conn.execute(
+                        f"UPDATE incidents SET {set_clause} WHERE incident_id = ?",
+                        (*updates.values(), incident_id),
+                    )
+                    conn.commit()
+                    return {"action": "enriched_existing", "incident_id": incident_id}
+                return {"action": "preserved", "incident_id": incident_id}
+
+            # Upstream-created skeleton row: safely enrich with newer verified fields.
+            is_default_alarm = existing.get("alarm_number") in {"", incident_id}
+            new_alarm_number = (
+                alarm_number
+                if (is_default_alarm and alarm_number != incident_id)
+                else existing["alarm_number"]
+            )
+            new_address = address if not _is_placeholder(address) else existing["address"]
+            new_district = district if not _is_placeholder(district) else existing["district"]
+            new_cat_code = (
+                category_code if not _is_placeholder(category_code) else existing["category_code"]
+            )
+            new_cat_name = (
+                category_name if not _is_placeholder(category_name) else existing["category_name"]
+            )
+            new_name = (
+                incident_name if not _is_placeholder(incident_name) else existing["incident_name"]
+            )
+            new_summary = summary if summary else existing["summary"]
+
+            conn.execute(
+                """
+                UPDATE incidents
+                SET alarm_number = ?,
+                    incident_name = ?,
+                    address = ?,
+                    district = ?,
+                    category_code = ?,
+                    category_name = ?,
+                    summary = ?
+                WHERE incident_id = ?
+                """,
+                (
+                    new_alarm_number,
+                    new_name,
+                    new_address,
+                    new_district,
+                    new_cat_code,
+                    new_cat_name,
+                    new_summary,
+                    incident_id,
+                ),
+            )
+            conn.commit()
+            return {"action": "updated", "incident_id": incident_id}
+
+    def build_incident_timeline(
+        self,
+        incident_id: str,
+        *,
+        max_group_messages: int = 200,
+        now_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """Fuse all calls (`incident_views`), formal `field_updates`, and unretracted group chat.
+
+        Returns a chronologically ordered UTC timeline with explicit source types and verification
+        levels (`caller_unverified` < `group_live` < `field_confirmed`).
+        """
+        incident_row = self.get_incident_record(incident_id)
+        views = self.get_incident_views(incident_id)
+        reports = self.get_incident_reports(incident_id)
+        field_updates = self.list_field_updates(incident_id)
+        group_res = self.query_group_messages(
+            incident_id,
+            max_messages=max_group_messages,
+            now_ms=now_ms,
+        )
+
+        reports_by_call: dict[str, dict[str, Any]] = {}
+        for rpt in reports:
+            reports_by_call.setdefault(rpt["call_id"], rpt)
+
+        sortable_entries: list[tuple[tuple[bool, int, int, int, str], dict[str, Any]]] = []
+
+        # 1. Upstream caller intake views (ALL calls, including unclosed close=False calls)
+        for seq_idx, view_row in enumerate(reversed(views)):
+            call_id = view_row["call_id"]
+            view = view_row["view"]
+            ts_utc, ts_ms = normalize_timestamp(view_row.get("updated_at"))
+            rpt_meta = reports_by_call.get(call_id)
+            caller_quotes = [
+                {
+                    "turn_id": ev.get("turn_id"),
+                    "source_kind": ev.get("source_kind"),
+                    "quote": ev.get("quote"),
+                    "start": ev.get("start"),
+                    "end": ev.get("end"),
+                }
+                for ev in view.get("evidence") or []
+                if ev.get("quote")
+            ]
+            entry: dict[str, Any] = {
+                "event_id": f"call:{call_id}",
+                "timestamp_utc": ts_utc,
+                "timestamp_ms": ts_ms,
+                "raw_time": view_row.get("updated_at"),
+                "source_type": "caller_intake",
+                "verification_level": "caller_unverified",
+                "authority_rank": 1,
+                "actor": f"报警通话({call_id})",
+                "summary": _summarize_upstream_view(view, call_id=call_id, report_meta=rpt_meta),
+                "details": {
+                    "call_id": call_id,
+                    "state_version": view_row["state_version"],
+                    "closed": rpt_meta is not None,
+                    "report_id": rpt_meta["report_id"] if rpt_meta else None,
+                    "template_id": rpt_meta["template_id"] if rpt_meta else None,
+                    "current_fact_count": len(view.get("current_facts") or []),
+                    "unresolved_fact_count": len(view.get("unresolved_facts") or []),
+                    "disputed_fact_count": len(view.get("disputed_facts") or []),
+                    "pending_candidate_count": len(view.get("pending_candidates") or []),
+                    "quotes": caller_quotes,
+                },
+            }
+            sort_key = (ts_ms is None, ts_ms or 0, seq_idx, 1, entry["event_id"])
+            sortable_entries.append((sort_key, entry))
+
+        # 2. Formal on-site responder updates (`field_updates`)
+        for seq_idx, row in enumerate(field_updates):
+            ts_utc, ts_ms = normalize_timestamp(row.get("reported_at"))
+            entry = {
+                "event_id": f"field:{row['update_id']}",
+                "timestamp_utc": ts_utc,
+                "timestamp_ms": ts_ms,
+                "raw_time": row.get("reported_at"),
+                "source_type": "field_update",
+                "verification_level": "field_confirmed",
+                "authority_rank": 3,
+                "actor": f"{row['reporter_name']}({row['reporter_unit']})",
+                "summary": _summarize_field_update(row),
+                "details": {
+                    "update_id": row["update_id"],
+                    "update_type": row["update_type"],
+                    "reporter_name": row["reporter_name"],
+                    "reporter_unit": row["reporter_unit"],
+                    "trapped_count": row["trapped_count"],
+                    "rescued_count": row["rescued_count"],
+                    "evacuated_count": row["evacuated_count"],
+                    "civilian_injured_count": row["civilian_injured_count"],
+                    "civilian_dead_count": row["civilian_dead_count"],
+                    "team_injured_count": row["team_injured_count"],
+                    "team_dead_count": row["team_dead_count"],
+                    "fire_status": row["fire_status"],
+                    "burning_material": row["burning_material"],
+                    "burning_area_sqm": row["burning_area_sqm"],
+                    "notes": row["notes"],
+                },
+            }
+            sort_key = (ts_ms is None, ts_ms or 0, seq_idx, 3, entry["event_id"])
+            sortable_entries.append((sort_key, entry))
+
+        # 3. Unretracted live group-chat messages (`group_messages`)
+        for seq_idx, msg in enumerate(reversed(group_res["messages"])):
+            ts_utc, ts_ms = normalize_timestamp(msg.get("send_time_ms"))
+            if msg.get("media"):
+                fname = msg["media"][0].get("filename") or msg["media"][0].get("media_id")
+                summary_text = f"上传媒体《{fname}》"
+            else:
+                summary_text = str(msg.get("content") or "")
+            entry = {
+                "event_id": f"group:{msg['message_id']}",
+                "timestamp_utc": ts_utc,
+                "timestamp_ms": ts_ms,
+                "raw_time": msg.get("send_time_ms"),
+                "source_type": "group_message",
+                "verification_level": "group_live",
+                "authority_rank": 2,
+                "actor": f"{msg['sender_name']}({msg['role_name']})",
+                "summary": summary_text,
+                "details": {
+                    "message_id": msg["message_id"],
+                    "group_id": msg["group_id"],
+                    "sender_name": msg["sender_name"],
+                    "role_name": msg["role_name"],
+                    "message_type": msg["message_type"],
+                    "content": msg["content"],
+                    "media": msg.get("media", []),
+                },
+            }
+            sort_key = (ts_ms is None, ts_ms or 0, seq_idx, 2, entry["event_id"])
+            sortable_entries.append((sort_key, entry))
+
+        sortable_entries.sort(key=lambda pair: pair[0])
+        timeline = [entry for _, entry in sortable_entries]
+
+        def _latest_of(source_type: str) -> dict[str, Any] | None:
+            for item in reversed(timeline):
+                if item["source_type"] == source_type:
+                    return item
+            return None
+
+        return {
+            "success": True,
+            "incident_id": incident_id,
+            "sandbox_incident": incident_row,
+            "has_upstream_calls": bool(views),
+            "has_field_updates": bool(field_updates),
+            "has_group_messages": bool(group_res["messages"]),
+            "has_on_site_feedback": bool(field_updates or group_res["messages"]),
+            "source_counts": {
+                "caller_intake": len(views),
+                "field_update": len(field_updates),
+                "group_message": len(group_res["messages"]),
+                "initial_reports": len(reports),
+            },
+            "latest_by_source": {
+                "caller_intake": _latest_of("caller_intake"),
+                "field_update": _latest_of("field_update"),
+                "group_message": _latest_of("group_message"),
+            },
+            "latest_overall": timeline[-1] if timeline else None,
+            "timeline": timeline,
+            "initial_reports": [
+                {
+                    "report_id": r["report_id"],
+                    "call_id": r["call_id"],
+                    "template_id": r["template_id"],
+                    "category_code": r["category_code"],
+                    "category_name": r["category_name"],
+                    "district": r["district"],
+                    "handoff_status": r["handoff_status"],
+                    "review_checks": r["review_checks"],
+                    "created_at": r["created_at"],
+                }
+                for r in reports
+            ],
+            "group_messages": group_res,
+        }
 
     def get_pipeline_checkpoint(self, call_id: str) -> dict[str, Any] | None:
         with get_connection(self.db_path) as conn:

@@ -187,6 +187,7 @@ def create_app(
                 detail=f"Incident {clean_id!r} not found in upstream ledger or sandbox.",
             )
 
+        timeline = repo.build_incident_timeline(clean_id)
         latest_view = views[0]["view"] if views else None
         latest_report = reports[0] if reports else None
         return {
@@ -196,9 +197,18 @@ def create_app(
             "field_updates": updates_q.rows,
             "group_messages": group_messages,
             "upstream_view": latest_view,
+            "upstream_views": views,
             "upstream_views_count": len(views),
             "initial_report": latest_report,
+            "initial_reports": reports,
             "initial_reports_count": len(reports),
+            "situation_timeline": {
+                "has_on_site_feedback": timeline["has_on_site_feedback"],
+                "source_counts": timeline["source_counts"],
+                "latest_by_source": timeline["latest_by_source"],
+                "latest_overall": timeline["latest_overall"],
+                "timeline": timeline["timeline"],
+            },
         }
 
     @app.post("/api/chat", response_model=ChatResponse)
@@ -220,6 +230,7 @@ def create_app(
             charts=res.charts,
             group_messages=res.group_messages,
             upstream_context=res.upstream_context,
+            situation_timeline=res.situation_timeline,
             trace_id=res.trace_id,
         )
 
