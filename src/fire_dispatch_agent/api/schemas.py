@@ -60,11 +60,17 @@ class ChatRequest(BaseModel):
         description="Optional conversation ID for multi-turn memory continuity.",
     )
     user_id: str = Field(default="commander", description="Operator/commander identifier.")
+    leaf_id: str | None = Field(
+        default=None,
+        description="Optional session-tree entry_id to branch or continue from.",
+    )
 
 
 class ChatResponse(BaseModel):
     conversation_id: str
     incident_id: str | None = None
+    leaf_entry_id: str | None = None
+    compaction: dict[str, Any] | None = None
     route_tier: str
     scenario_id: str | None = None
     answer: str
@@ -75,6 +81,28 @@ class ChatResponse(BaseModel):
     upstream_context: dict[str, Any] | None = None
     situation_timeline: dict[str, Any] | None = None
     trace_id: str | None = None
+
+
+class CompactRequest(BaseModel):
+    leaf_id: str | None = Field(
+        default=None,
+        description="Optional session-tree leaf entry_id to compact (defaults to active_leaf_id).",
+    )
+    custom_instructions: str | None = Field(
+        default=None,
+        description="Optional extra focus instructions for compaction summary.",
+    )
+    force: bool = Field(
+        default=True,
+        description="Allow compacting even when below automatic token trigger threshold.",
+    )
+
+
+class BranchSwitchRequest(BaseModel):
+    leaf_id: str | None = Field(
+        default=None,
+        description="Target session_entries entry_id to activate as active_leaf_id.",
+    )
 
 
 class ConversationDeleteResponse(BaseModel):

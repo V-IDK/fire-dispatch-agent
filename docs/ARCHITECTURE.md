@@ -35,7 +35,7 @@
 │                   7-op DAG SM,    │       - sqlglot AST read-only guard │
 │                   3-column view   │       - upstream fact/evidence tool │
 │     • reporting/  num/district    │       - group-chat & chart fusion   │
-│                   T001/T005 draft │       - MessageTrimHook             │
+│                   T001/T005 draft │       - Pi session-tree compactor   │
 ├───────────────────────────────────┴─────────────────────────────────────┤
 │  Layer 2: Shared Data Hub (`storage/`)                                  │
 │     • Unified SQLite engine keyed by `incident_id`:                     │
@@ -43,6 +43,8 @@
 │       (2) Synthetic command sandbox (incidents, units, stations,        │
 │           hydrants, key sites, historical stats)                        │
 │       (3) Incident group-chat messages (unretracted + media metadata)   │
+│       (4) Append-only conversation session tree (`session_entries` +    │
+│           `active_leaf_id`) for lossless compaction & branching         │
 ├─────────────────────────────────────────────────────────────────────────┤
 │  Layer 1: Shared Foundation & Cross-Cutting Observability               │
 │     • config.py      — Typed `.env` settings (`offline` / `live` modes) │
@@ -72,7 +74,7 @@ flowchart LR
         Q["Commander Query<br/>(+ optional incident_id)"] --> R["command/router<br/>YAML -> Bigram -> Hybrid KB"]
         KB --> R
         R --> S["command/skill & sql_catalog<br/>Section Slicer + sqlId Templates"]
-        S --> AG["command/agent<br/>ReAct Loop + MessageTrimHook"]
+        S --> AG["command/agent<br/>ReAct Loop + Session-Tree Compactor"]
         AG --> T1["Upstream Read Tools<br/>(3-col view, quotes, pending checks, report)"]
         AG --> T2["AST-Guarded SQL + Group Chat<br/>(sqlId / sqlglot SELECT-only)"]
         DB <--> T1
@@ -103,9 +105,9 @@ flowchart LR
 | `intake/` | Upstream | Optional 16kHz WAV prep & ASR/diarization hooks; strict same-cluster speaker-role adjudication (`caller`/`dispatcher`/`unknown`); knowledge-augmented open proposal compiler. | Cross-cluster citations rejected; mixed clusters downgrade to `unknown`; multi-segment runs enforce append-only prefix consistency. |
 | `admission/` | Upstream | `A_v2` JSON Schema validator; 23-slot rule checks; identity hash verification; character-level citation slice verification; 7-op topological DAG execution; replay consistency self-check; 3-column reportable view projector. | `0 <= start < end <= len(text)` and `turn.text[start:end] == quote`; `source_kind == turn.role`; cycles fail hard; post-commit replay must match materialized state. |
 | `reporting/` | Upstream | Post-admission extraction of `initial.*` sections; Arabic + Chinese numeral regex verification; district-in-address containment check; `T001` (general) & `T005` (social/public rescue) Markdown renderer + *Pending Verification* list. | Never emit unverified numbers or out-of-address districts; preserve `null` vs `0` distinction. |
-| `storage/` | Shared Hub | Unified SQLite schema, migrations, and typed repository layer connecting upstream and downstream by `incident_id`: append-only `admission_events` & `admission_batches`, `incident_views`, `incident_reports`, `pipeline_checkpoints`, non-destructive upstream-to-`incidents` projection, UTC-normalized multi-source timeline builder (`build_incident_timeline`), synthetic command tables (`incidents`, `dispatched_units`, `field_updates`, `fire_stations`, `hydrants`, `key_units`, `fire_stats`), `group_messages`, and conversation history (`conversations`, `chat_messages`). | Event table is strictly append-only via SQLite `BEFORE UPDATE`/`BEFORE DELETE` triggers; upstream projection never clobbers dispatched rows; synthetic seed is idempotent and deterministic. |
-| `command/` | Downstream | 3-tier deterministic router (YAML `strong`/`normal`/`exclude`/`minScore` → character bigram matcher `>= 0.45` → local hybrid KB); `SKILL.md` `## ` section slicer; `sqlId` parameterized template catalog (`?` binding); `sqlglot` AST read-only SQL guard; ReAct loop; multi-call upstream evidence/report tool & unified multi-source situation timeline tool (`get_incident_situation_timeline`); symmetric prefetch & auto-fusion across calls, field updates & group chat; structured chart emitter; `MessageTrimHook`. | Prefer `sqlId` templates over free-hand SQL; reject any non-`SELECT`/multi-statement/DDL/DML/PRAGMA/ATTACH query via `sqlglot` AST; distinguish `caller_unverified` / `group_live` / `field_confirmed`; cap context bloat via `MessageTrimHook`. |
-| `api/` & `cli.py` | Interfaces | `cli.py` (`fda seed`, `fda replay`, `fda intake`, `fda chat`, `fda serve`) and FastAPI SSE server (`/health`, `/api/intake`, `/api/incidents/{incident_id}`, `/api/chat`, `/api/chat/stream`, `/api/conversations`, `/api/traces`, `/api/traces/{trace_id}`) emitting thinking, progress, token-level text deltas, structured tables, and charts. | Both CLI and API share identical service orchestration and run in `offline` or `live` mode. |
+| `storage/` | Shared Hub | Unified SQLite schema, migrations, and typed repository layer connecting upstream and downstream by `incident_id`: append-only `admission_events` & `admission_batches`, `incident_views`, `incident_reports`, `pipeline_checkpoints`, non-destructive upstream-to-`incidents` projection, UTC-normalized multi-source timeline builder (`build_incident_timeline`), synthetic command tables (`incidents`, `dispatched_units`, `field_updates`, `fire_stations`, `hydrants`, `key_units`, `fire_stats`), `group_messages`, and conversation history (`conversations` with `active_leaf_id`, `chat_messages`, and append-only `session_entries` tree). | Event table is strictly append-only via SQLite `BEFORE UPDATE`/`BEFORE DELETE` triggers; `session_entries` forbids `UPDATE` via trigger so compacted raw entries stay intact; upstream projection never clobbers dispatched rows; synthetic seed is idempotent and deterministic. |
+| `command/` | Downstream | 3-tier deterministic router (YAML `strong`/`normal`/`exclude`/`minScore` → character bigram matcher `>= 0.45` → local hybrid KB); `SKILL.md` `## ` section slicer; `sqlId` parameterized template catalog (`?` binding); `sqlglot` AST read-only SQL guard; ReAct loop; multi-call upstream evidence/report tool & unified multi-source situation timeline tool (`get_incident_situation_timeline`); symmetric prefetch & auto-fusion across calls, field updates & group chat; structured chart emitter; Pi-inspired `ContextCompactor` (Cumulative Summary + Recent Tail via `first_kept_entry_id`, iterative compaction, tree branching, structural oversized tool-output/args pruning, atomic tool-call pairing & legacy `MessageTrimHook`). | Prefer `sqlId` templates over free-hand SQL; reject any non-`SELECT`/multi-statement/DDL/DML/PRAGMA/ATTACH query via `sqlglot` AST; distinguish `caller_unverified` / `group_live` / `field_confirmed`; project LLM context by entry IDs without mutating raw history and preserve `null != 0` during compaction. |
+| `api/` & `cli.py` | Interfaces | `cli.py` (`fda seed`, `fda replay`, `fda intake`, `fda chat` with `/compact`/`/tree`/`/branch`, `fda serve`) and FastAPI SSE server (`/health`, `/api/intake`, `/api/incidents/{incident_id}`, `/api/chat`, `/api/chat/stream`, `/api/conversations`, `/api/conversations/{id}/tree|compact|branch`, `/api/traces`, `/api/traces/{trace_id}`) emitting thinking, progress, token-level text deltas, structured tables, and charts. | Both CLI and API share identical service orchestration and run in `offline` or `live` mode. |
 
 ---
 

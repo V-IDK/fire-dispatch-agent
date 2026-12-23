@@ -40,6 +40,8 @@ class CommandSessionState:
     situation_timeline: dict[str, Any] | None = None
     kb_result: dict[str, Any] | None = None
     thinking_logs: list[str] = field(default_factory=list)
+    active_leaf_id: str | None = None
+    compaction_result: dict[str, Any] | None = None
 
     def add_thinking(self, message: str) -> None:
         if message:

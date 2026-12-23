@@ -114,6 +114,49 @@ class Settings(BaseSettings):
     router_min_similarity: float = Field(default=0.45, ge=0.0, le=1.0)
     group_chat_max_messages: int = Field(default=200, ge=1, le=1000)
 
+    # Pi-inspired session tree compaction & oversized tool payload guardrails
+    context_compaction_enabled: bool = Field(
+        default=True,
+        description="Enable append-only session tree compaction (summary + recent tail).",
+    )
+    context_window_tokens: int = Field(default=32768, ge=1024, le=1000000)
+    context_compact_trigger_tokens: int = Field(
+        default=16000,
+        ge=200,
+        le=900000,
+        description="Estimated active-context token threshold triggering automatic compaction.",
+    )
+    context_keep_recent_turns: int = Field(
+        default=2,
+        ge=1,
+        le=20,
+        description="Minimum number of recent turns retained verbatim past firstKeptEntryId.",
+    )
+    context_keep_recent_tokens: int = Field(
+        default=6000,
+        ge=200,
+        le=200000,
+        description="Token budget for recent tail entries kept verbatim past firstKeptEntryId.",
+    )
+    tool_output_max_chars: int = Field(
+        default=6000,
+        ge=200,
+        le=200000,
+        description="Max chars of an active in-turn tool output sent to LLM (raw stays in DB).",
+    )
+    historical_tool_output_max_chars: int = Field(
+        default=1500,
+        ge=100,
+        le=50000,
+        description="Max chars of historical tool outputs projected from earlier kept turns.",
+    )
+    tool_args_max_chars: int = Field(
+        default=2000,
+        ge=100,
+        le=50000,
+        description="Max chars of historical assistant tool_call arguments projected to LLM.",
+    )
+
     # Cross-cutting observability & span tracing
     trace_enabled: bool = Field(
         default=True,

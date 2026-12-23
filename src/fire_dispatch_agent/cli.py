@@ -161,6 +161,8 @@ def _cmd_chat(args: argparse.Namespace) -> int:
                         {
                             "conversation_id": res.conversation_id,
                             "incident_id": res.incident_id,
+                            "leaf_entry_id": res.leaf_entry_id,
+                            "compaction": res.compaction,
                             "route_tier": res.route_tier,
                             "scenario_id": res.scenario_id,
                             "answer": res.answer,
@@ -181,7 +183,8 @@ def _cmd_chat(args: argparse.Namespace) -> int:
         conv_id = args.conversation_id
         print(
             f"Fire Dispatch Agent interactive chat (mode={settings.mode}, "
-            f"incident_id={args.incident_id or 'none'}). Type 'exit' to quit."
+            f"incident_id={args.incident_id or 'none'}). "
+            "Commands: /compact [focus], /tree, /branch <entry_id>, exit."
         )
         while True:
             try:
@@ -190,6 +193,57 @@ def _cmd_chat(args: argparse.Namespace) -> int:
                 break
             if not line or line.lower() in {"exit", "quit", "q"}:
                 break
+            if line.startswith("/compact"):
+                if not conv_id:
+                    print("[compact] 当前暂无活动会话。")
+                    continue
+                extra = line[len("/compact") :].strip() or None
+                cmp_res = agent.compact_conversation(
+                    conv_id, custom_instructions=extra, trigger="manual", force=True
+                )
+                if cmp_res.get("compacted"):
+                    print(
+                        f"[compact] 已生成压缩节点 {cmp_res['compaction_entry_id']}："
+                        f"折叠 {cmp_res['compacted_count']} 条历史记录，"
+                        f"first_kept_entry_id={cmp_res['first_kept_entry_id']}，"
+                        f"估算 token {cmp_res['tokens_before']} -> {cmp_res['tokens_after']}"
+                    )
+                else:
+                    print(f"[compact] 未执行压缩：{cmp_res.get('reason')}")
+                continue
+            if line == "/tree":
+                if not conv_id:
+                    print("[tree] 当前暂无活动会话。")
+                    continue
+                tree = agent.repo.get_session_tree(conv_id)
+                print(
+                    f"[tree] conversation={conv_id} active_leaf={tree['active_leaf_id']} "
+                    f"entries={tree['entry_count']} compactions={tree['compaction_count']} "
+                    f"leaves={tree['leaves']}"
+                )
+                for entry in tree["entries"]:
+                    mark = "*" if entry["entry_id"] == tree["active_leaf_id"] else " "
+                    preview = " ".join(str(entry["content"]).split())[:50]
+                    print(
+                        f"  {mark} {entry['entry_id']} <- {entry['parent_id'] or 'ROOT'} "
+                        f"[{entry['entry_type']}/{entry['role'] or '-'}] {preview}"
+                    )
+                continue
+            if line.startswith("/branch "):
+                if not conv_id:
+                    print("[branch] 当前暂无活动会话。")
+                    continue
+                target_leaf = line[len("/branch ") :].strip()
+                try:
+                    switched = agent.repo.switch_conversation_leaf(conv_id, target_leaf)
+                    print(
+                        f"[branch] 活动叶节点已切换：{switched['previous_leaf_id']} -> "
+                        f"{switched['active_leaf_id']}"
+                        f"（当前分支深度 {switched['active_path_length']}）"
+                    )
+                except ValueError as exc:
+                    print(f"[branch] 切换失败：{exc}")
+                continue
             res = agent.ask(
                 line,
                 incident_id=args.incident_id,

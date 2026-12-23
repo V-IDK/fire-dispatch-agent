@@ -5,18 +5,20 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+import uuid
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from fire_dispatch_agent.admission.contracts import canonical_hash, json_dumps_canonical
-from fire_dispatch_agent.admission.errors import AdmissionError, StateConflictError
+from fire_dispatch_agent.json_utils import canonical_hash, json_dumps_canonical
 from fire_dispatch_agent.storage.db import get_connection, init_database
 
 DEFAULT_LOCAL_TZ = timezone(timedelta(hours=8))
 UPSTREAM_INCIDENT_STATUS = "已接警待到场"
 _PLACEHOLDER_VALUES = frozenset({"", "待核", "待核实", "未取得", "00000", "接警待核警情"})
+_UNSET: Any = object()
+VALID_SESSION_ENTRY_TYPES = frozenset({"message", "compaction", "branch_summary"})
 
 
 def _utc_now() -> str:
@@ -138,6 +140,8 @@ def _summarize_field_update(row: dict[str, Any]) -> str:
 def _registry_put(registry: dict[str, dict[str, Any]], record: dict[str, Any], key: str) -> None:
     identifier = record[key]
     if identifier in registry and registry[identifier] != record:
+        from fire_dispatch_agent.admission.errors import AdmissionError
+
         raise AdmissionError(
             f"Replay detected conflicting definition for {key}={identifier}",
             code="replay_conflict",
@@ -182,6 +186,8 @@ class StorageRepository:
                 (call_id, batch_id),
             ).fetchone()
             if row is not None and row[0] != request_hash:
+                from fire_dispatch_agent.admission.errors import StateConflictError
+
                 raise StateConflictError(
                     f"Batch {batch_id} for call {call_id} already committed with different content",
                     code="batch_conflict",
@@ -229,6 +235,8 @@ class StorageRepository:
 
         replayed = self.replay_state(call_id, batch_id=batch_id)
         if canonical_hash(replayed) != canonical_hash(state):
+            from fire_dispatch_agent.admission.errors import AdmissionError
+
             raise AdmissionError(
                 "Post-commit event replay state hash differs from in-memory execution state",
                 code="replay_mismatch",
@@ -241,6 +249,8 @@ class StorageRepository:
         When `batch_id` is given (e.g. a whole-prefix rerun), replays that batch's
         append-only event stream while preserving all prior batches immutably.
         """
+        from fire_dispatch_agent.admission.errors import AdmissionError
+
         with get_connection(self.db_path) as conn:
             if batch_id is not None:
                 batch_rows = conn.execute(
@@ -1071,7 +1081,8 @@ class StorageRepository:
             if user_id:
                 rows = conn.execute(
                     """
-                    SELECT conversation_id, user_id, title, incident_id, created_at, updated_at
+                    SELECT conversation_id, user_id, title, incident_id, active_leaf_id,
+                           created_at, updated_at
                     FROM conversations
                     WHERE user_id = ?
                     ORDER BY updated_at DESC
@@ -1082,13 +1093,334 @@ class StorageRepository:
             else:
                 rows = conn.execute(
                     """
-                    SELECT conversation_id, user_id, title, incident_id, created_at, updated_at
+                    SELECT conversation_id, user_id, title, incident_id, active_leaf_id,
+                           created_at, updated_at
                     FROM conversations
                     ORDER BY updated_at DESC
                     LIMIT 200
                     """
                 ).fetchall()
         return [dict(row) for row in rows]
+
+    def get_conversation(self, conversation_id: str) -> dict[str, Any] | None:
+        """Fetch conversation metadata including current `active_leaf_id`."""
+        with get_connection(self.db_path) as conn:
+            row = conn.execute(
+                """
+                SELECT conversation_id, user_id, title, incident_id, active_leaf_id,
+                       created_at, updated_at
+                FROM conversations
+                WHERE conversation_id = ?
+                """,
+                (conversation_id,),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    @staticmethod
+    def _decode_session_entry(row: sqlite3.Row) -> dict[str, Any]:
+        raw_payload = row["payload_json"]
+        try:
+            payload = json.loads(raw_payload) if raw_payload else {}
+        except ValueError:
+            payload = {}
+        return {
+            "entry_id": row["entry_id"],
+            "conversation_id": row["conversation_id"],
+            "parent_id": row["parent_id"],
+            "entry_type": row["entry_type"],
+            "role": row["role"],
+            "turn_id": row["turn_id"],
+            "incident_id": row["incident_id"],
+            "content": row["content"],
+            "payload": payload if isinstance(payload, dict) else {},
+            "token_estimate": int(row["token_estimate"] or 0),
+            "created_at": row["created_at"],
+        }
+
+    def append_session_entry(
+        self,
+        *,
+        conversation_id: str,
+        entry_type: str,
+        content: str = "",
+        role: str | None = None,
+        parent_id: str | None = _UNSET,
+        turn_id: str | None = None,
+        incident_id: str | None = None,
+        payload: dict[str, Any] | None = None,
+        token_estimate: int = 0,
+        entry_id: str | None = None,
+        advance_leaf: bool = True,
+    ) -> dict[str, Any]:
+        """Append an immutable node to the session tree and optionally advance active leaf."""
+        if entry_type not in VALID_SESSION_ENTRY_TYPES:
+            raise ValueError(
+                f"Invalid session entry_type={entry_type!r}; "
+                f"expected one of {sorted(VALID_SESSION_ENTRY_TYPES)}"
+            )
+        prefix = {"message": "ENT", "compaction": "CMP", "branch_summary": "BRN"}[entry_type]
+        resolved_entry_id = (entry_id or f"{prefix}_{uuid.uuid4().hex[:12]}").strip()
+        payload_dict = dict(payload or {})
+        now = _utc_now()
+
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA foreign_keys=ON;")
+            conn.execute("BEGIN IMMEDIATE")
+            conv_row = conn.execute(
+                "SELECT active_leaf_id FROM conversations WHERE conversation_id = ?",
+                (conversation_id,),
+            ).fetchone()
+            if conv_row is None:
+                title = " ".join(content.split())[:30] or "新会话"
+                conn.execute(
+                    """
+                    INSERT INTO conversations
+                        (conversation_id, user_id, title, incident_id, active_leaf_id,
+                         created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (conversation_id, None, title, incident_id, None, now, now),
+                )
+                current_leaf = None
+            else:
+                current_leaf = conv_row["active_leaf_id"]
+
+            if parent_id is _UNSET:
+                resolved_parent_id = current_leaf
+            else:
+                resolved_parent_id = parent_id
+                if resolved_parent_id is not None:
+                    parent_row = conn.execute(
+                        """
+                        SELECT entry_id FROM session_entries
+                        WHERE entry_id = ? AND conversation_id = ?
+                        """,
+                        (resolved_parent_id, conversation_id),
+                    ).fetchone()
+                    if parent_row is None:
+                        raise ValueError(
+                            f"Parent entry {resolved_parent_id!r} not found in "
+                            f"conversation {conversation_id!r}"
+                        )
+
+            conn.execute(
+                """
+                INSERT INTO session_entries (
+                    entry_id, conversation_id, parent_id, entry_type, role,
+                    turn_id, incident_id, content, payload_json, token_estimate, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    resolved_entry_id,
+                    conversation_id,
+                    resolved_parent_id,
+                    entry_type,
+                    role,
+                    turn_id,
+                    incident_id,
+                    content,
+                    json_dumps_canonical(payload_dict),
+                    max(0, int(token_estimate)),
+                    now,
+                ),
+            )
+            if advance_leaf:
+                conn.execute(
+                    """
+                    UPDATE conversations
+                    SET active_leaf_id = ?,
+                        incident_id = COALESCE(?, incident_id),
+                        updated_at = ?
+                    WHERE conversation_id = ?
+                    """,
+                    (resolved_entry_id, incident_id, now, conversation_id),
+                )
+            conn.commit()
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+        return {
+            "entry_id": resolved_entry_id,
+            "conversation_id": conversation_id,
+            "parent_id": resolved_parent_id,
+            "entry_type": entry_type,
+            "role": role,
+            "turn_id": turn_id,
+            "incident_id": incident_id,
+            "content": content,
+            "payload": payload_dict,
+            "token_estimate": max(0, int(token_estimate)),
+            "created_at": now,
+        }
+
+    def get_session_entry(self, entry_id: str) -> dict[str, Any] | None:
+        """Fetch a single immutable session tree entry by `entry_id`."""
+        with get_connection(self.db_path) as conn:
+            row = conn.execute(
+                """
+                SELECT entry_id, conversation_id, parent_id, entry_type, role,
+                       turn_id, incident_id, content, payload_json, token_estimate, created_at
+                FROM session_entries
+                WHERE entry_id = ?
+                """,
+                (entry_id,),
+            ).fetchone()
+        return self._decode_session_entry(row) if row is not None else None
+
+    def list_session_entries(self, conversation_id: str) -> list[dict[str, Any]]:
+        """List all immutable entries in a conversation's session tree in insertion order."""
+        with get_connection(self.db_path) as conn:
+            rows = conn.execute(
+                """
+                SELECT entry_id, conversation_id, parent_id, entry_type, role,
+                       turn_id, incident_id, content, payload_json, token_estimate, created_at
+                FROM session_entries
+                WHERE conversation_id = ?
+                ORDER BY rowid ASC
+                """,
+                (conversation_id,),
+            ).fetchall()
+        return [self._decode_session_entry(row) for row in rows]
+
+    def get_session_branch(
+        self,
+        conversation_id: str,
+        *,
+        leaf_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Walk `parent_id` from `leaf_id` (or `active_leaf_id`) to root, returning root->leaf."""
+        target_leaf = leaf_id
+        if target_leaf is None:
+            conv = self.get_conversation(conversation_id)
+            if conv is None:
+                return []
+            target_leaf = conv.get("active_leaf_id")
+            if not target_leaf:
+                return []
+
+        entries = self.list_session_entries(conversation_id)
+        by_id = {e["entry_id"]: e for e in entries}
+        if target_leaf not in by_id:
+            raise ValueError(
+                f"Leaf entry {target_leaf!r} not found in conversation {conversation_id!r}"
+            )
+
+        path_rev: list[dict[str, Any]] = []
+        visited: set[str] = set()
+        cursor: str | None = target_leaf
+        while cursor is not None:
+            if cursor in visited:
+                raise ValueError(
+                    f"Cycle detected in session tree for conversation "
+                    f"{conversation_id!r} at {cursor!r}"
+                )
+            node = by_id.get(cursor)
+            if node is None:
+                break
+            visited.add(cursor)
+            path_rev.append(node)
+            cursor = node["parent_id"]
+        path_rev.reverse()
+        return path_rev
+
+    def switch_conversation_leaf(
+        self,
+        conversation_id: str,
+        leaf_id: str | None,
+    ) -> dict[str, Any]:
+        """Point `conversations.active_leaf_id` to an existing node to branch/rewind safely."""
+        conv = self.get_conversation(conversation_id)
+        if conv is None:
+            raise ValueError(f"Conversation {conversation_id!r} not found")
+        if leaf_id is not None:
+            entry = self.get_session_entry(leaf_id)
+            if entry is None or entry["conversation_id"] != conversation_id:
+                raise ValueError(
+                    f"Entry {leaf_id!r} does not belong to conversation {conversation_id!r}"
+                )
+
+        now = _utc_now()
+        with get_connection(self.db_path) as conn:
+            conn.execute(
+                """
+                UPDATE conversations
+                SET active_leaf_id = ?, updated_at = ?
+                WHERE conversation_id = ?
+                """,
+                (leaf_id, now, conversation_id),
+            )
+            conn.commit()
+
+        active_path = self.get_session_branch(conversation_id, leaf_id=leaf_id) if leaf_id else []
+        return {
+            "conversation_id": conversation_id,
+            "previous_leaf_id": conv.get("active_leaf_id"),
+            "active_leaf_id": leaf_id,
+            "active_path_entry_ids": [e["entry_id"] for e in active_path],
+            "active_path_length": len(active_path),
+        }
+
+    def get_session_tree(self, conversation_id: str) -> dict[str, Any]:
+        """Inspect the full append-only session tree (roots, leaves, compactions, active branch)."""
+        conv = self.get_conversation(conversation_id)
+        entries = self.list_session_entries(conversation_id)
+        children_by_parent: dict[str, list[str]] = {}
+        roots: list[str] = []
+        parent_ids_used: set[str] = set()
+        compactions: list[dict[str, Any]] = []
+
+        for entry in entries:
+            eid = entry["entry_id"]
+            pid = entry["parent_id"]
+            if pid is None:
+                roots.append(eid)
+            else:
+                parent_ids_used.add(pid)
+                children_by_parent.setdefault(pid, []).append(eid)
+            if entry["entry_type"] == "compaction":
+                payload = entry["payload"]
+                compactions.append(
+                    {
+                        "entry_id": eid,
+                        "parent_id": pid,
+                        "first_kept_entry_id": payload.get("first_kept_entry_id"),
+                        "compacted_entry_ids": list(payload.get("compacted_entry_ids") or []),
+                        "previous_compaction_id": payload.get("previous_compaction_id"),
+                        "tokens_before": payload.get("tokens_before"),
+                        "tokens_after": payload.get("tokens_after"),
+                        "trigger": payload.get("trigger"),
+                        "created_at": entry["created_at"],
+                    }
+                )
+
+        leaves = [e["entry_id"] for e in entries if e["entry_id"] not in parent_ids_used]
+        active_leaf_id = conv.get("active_leaf_id") if conv else None
+        active_path = (
+            self.get_session_branch(conversation_id, leaf_id=active_leaf_id)
+            if active_leaf_id
+            else []
+        )
+        return {
+            "conversation_id": conversation_id,
+            "exists": conv is not None,
+            "incident_id": conv.get("incident_id") if conv else None,
+            "active_leaf_id": active_leaf_id,
+            "entry_count": len(entries),
+            "compaction_count": len(compactions),
+            "roots": roots,
+            "leaves": leaves,
+            "active_path_entry_ids": [e["entry_id"] for e in active_path],
+            "children_by_parent": children_by_parent,
+            "compactions": compactions,
+            "entries": entries,
+        }
 
     def list_chat_messages(self, conversation_id: str) -> list[dict[str, Any]]:
         with get_connection(self.db_path) as conn:
@@ -1134,6 +1466,10 @@ class StorageRepository:
 
     def delete_conversation(self, conversation_id: str) -> int:
         with get_connection(self.db_path) as conn:
+            entry_cur = conn.execute(
+                "DELETE FROM session_entries WHERE conversation_id = ?",
+                (conversation_id,),
+            )
             msg_cur = conn.execute(
                 "DELETE FROM chat_messages WHERE conversation_id = ?",
                 (conversation_id,),
@@ -1143,4 +1479,4 @@ class StorageRepository:
                 (conversation_id,),
             )
             conn.commit()
-        return msg_cur.rowcount + conv_cur.rowcount
+        return entry_cur.rowcount + msg_cur.rowcount + conv_cur.rowcount

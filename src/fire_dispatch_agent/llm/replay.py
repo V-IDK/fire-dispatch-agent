@@ -150,6 +150,8 @@ class OfflineReplayLLMClient:
                     payload = self._replay_extraction(user_text)
                 elif stage == "initial_report_route":
                     payload = self._replay_initial_report_route(user_text)
+                elif stage == "context_compaction":
+                    payload = self._replay_context_compaction(user_text)
                 else:
                     payload = {"message": "offline replay response", "stage": stage}
 
@@ -241,11 +243,7 @@ class OfflineReplayLLMClient:
             max_tokens=max_tokens,
             metadata=metadata,
         )
-        data = (
-            resp.parsed_json
-            if resp.parsed_json is not None
-            else strict_json_loads(resp.content)
-        )
+        data = resp.parsed_json if resp.parsed_json is not None else strict_json_loads(resp.content)
         if json_schema is not None:
             StrictValidator(json_schema).validate(data)
         if post_validator is not None:
@@ -873,3 +871,39 @@ class OfflineReplayLLMClient:
                 },
             },
         }
+
+    def _replay_context_compaction(self, user_text: str) -> str:
+        """Deterministic offline summary synthesis for `stage='context_compaction'`."""
+        lines = [ln.strip() for ln in user_text.splitlines() if ln.strip()]
+        kept_bullets: list[str] = []
+        for ln in lines:
+            if ln.startswith(
+                ("- ", "* ", "• ", "[ENT_", "[CMP_", "警情ID", "历史摘要", "工具调用")
+            ):
+                kept_bullets.append(ln[:220])
+            elif any(
+                kw in ln
+                for kw in (
+                    "待核",
+                    "被困",
+                    "伤亡",
+                    "消火栓",
+                    "消防站",
+                    "出动",
+                    "群消息",
+                    "初报",
+                    "INC_",
+                )
+            ):
+                kept_bullets.append(f"- {ln[:220]}")
+            if len(kept_bullets) >= 12:
+                break
+        if not kept_bullets:
+            snippet = " ".join(lines)[:400]
+            kept_bullets = [f"- {snippet or '已归档中间历史对话。'}"]
+        return (
+            "【历史上下文压缩摘要（离线确定性汇总）】\n"
+            + "\n".join(kept_bullets)
+            + "\n【防幻觉红线】未核实或为 null 的被困/伤亡人数严禁补写为 0；"
+            "须继续区分群众来电(caller_unverified)、群聊动态(group_live)与现场正式反馈(field_confirmed)。"
+        )

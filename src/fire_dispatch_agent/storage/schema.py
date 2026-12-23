@@ -232,7 +232,7 @@ CREATE INDEX IF NOT EXISTS idx_group_messages_incident
     ON group_messages (incident_id, is_withdraw, send_time_ms);
 
 -- =========================================================================
--- 4. Multi-Turn Command Q&A Conversations
+-- 4. Multi-Turn Command Q&A Conversations & Append-Only Session Tree
 -- =========================================================================
 
 CREATE TABLE IF NOT EXISTS conversations (
@@ -240,6 +240,7 @@ CREATE TABLE IF NOT EXISTS conversations (
     user_id TEXT,
     title TEXT NOT NULL,
     incident_id TEXT,
+    active_leaf_id TEXT,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
@@ -258,4 +259,30 @@ CREATE TABLE IF NOT EXISTS chat_messages (
 
 CREATE INDEX IF NOT EXISTS idx_chat_messages_conv
     ON chat_messages (conversation_id, id);
+
+CREATE TABLE IF NOT EXISTS session_entries (
+    entry_id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    parent_id TEXT,
+    entry_type TEXT NOT NULL,
+    role TEXT,
+    turn_id TEXT,
+    incident_id TEXT,
+    content TEXT NOT NULL DEFAULT '',
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    token_estimate INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_session_entries_conv_parent
+    ON session_entries (conversation_id, parent_id);
+
+CREATE INDEX IF NOT EXISTS idx_session_entries_conv_type
+    ON session_entries (conversation_id, entry_type);
+
+CREATE TRIGGER IF NOT EXISTS trg_session_entries_no_update
+BEFORE UPDATE ON session_entries
+BEGIN
+    SELECT RAISE(ABORT, 'session_entries is append-only: UPDATE forbidden');
+END;
 """

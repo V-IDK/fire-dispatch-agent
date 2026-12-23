@@ -15,8 +15,10 @@ from fastapi.responses import StreamingResponse
 from fire_dispatch_agent import __version__
 from fire_dispatch_agent.admission.errors import AdmissionError
 from fire_dispatch_agent.api.schemas import (
+    BranchSwitchRequest,
     ChatRequest,
     ChatResponse,
+    CompactRequest,
     ConversationDeleteResponse,
     HealthResponse,
     IntakeRequest,
@@ -213,15 +215,21 @@ def create_app(
 
     @app.post("/api/chat", response_model=ChatResponse)
     def chat_sync(req: ChatRequest) -> ChatResponse:
-        res = agent.ask(
-            req.query,
-            incident_id=req.incident_id,
-            conversation_id=req.conversation_id,
-            user_id=req.user_id,
-        )
+        try:
+            res = agent.ask(
+                req.query,
+                incident_id=req.incident_id,
+                conversation_id=req.conversation_id,
+                user_id=req.user_id,
+                leaf_id=req.leaf_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         return ChatResponse(
             conversation_id=res.conversation_id,
             incident_id=res.incident_id,
+            leaf_entry_id=res.leaf_entry_id,
+            compaction=res.compaction,
             route_tier=res.route_tier,
             scenario_id=res.scenario_id,
             answer=res.answer,
@@ -244,6 +252,7 @@ def create_app(
                         incident_id=req.incident_id,
                         conversation_id=req.conversation_id,
                         user_id=req.user_id,
+                        leaf_id=req.leaf_id,
                     ):
                         yield _format_sse(ev.event_type, ev.data)
                 except Exception as exc:  # pragma: no cover - defensive SSE error frame
@@ -274,6 +283,68 @@ def create_app(
             "messages": msgs,
             "count": len(msgs),
         }
+
+    @app.get("/api/conversations/{conversation_id}/tree")
+    def get_conversation_tree(
+        conversation_id: str,
+        leaf_id: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        tree = repo.get_session_tree(conversation_id)
+        if not tree["exists"]:
+            raise HTTPException(
+                status_code=404, detail=f"Conversation {conversation_id!r} not found."
+            )
+        try:
+            proj = agent.compactor.build_context(conversation_id, leaf_id=leaf_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        tree["projected_context"] = {
+            "leaf_entry_id": proj.leaf_entry_id,
+            "latest_compaction_id": proj.latest_compaction_id,
+            "tail_entry_ids": proj.tail_entry_ids,
+            "included_entry_ids": proj.included_entry_ids,
+            "omitted_entry_ids": proj.omitted_entry_ids,
+            "message_count": len(proj.messages),
+            "estimated_tokens": proj.estimated_tokens,
+        }
+        return tree
+
+    @app.post("/api/conversations/{conversation_id}/compact")
+    async def compact_conversation(
+        conversation_id: str,
+        req: CompactRequest | None = None,
+    ) -> dict[str, Any]:
+        conv = repo.get_conversation(conversation_id)
+        if conv is None:
+            raise HTTPException(
+                status_code=404, detail=f"Conversation {conversation_id!r} not found."
+            )
+        body = req or CompactRequest()
+        try:
+            return await agent.acompact_conversation(
+                conversation_id,
+                leaf_id=body.leaf_id,
+                custom_instructions=body.custom_instructions,
+                trigger="manual",
+                force=body.force,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/conversations/{conversation_id}/branch")
+    def switch_conversation_branch(
+        conversation_id: str,
+        req: BranchSwitchRequest,
+    ) -> dict[str, Any]:
+        conv = repo.get_conversation(conversation_id)
+        if conv is None:
+            raise HTTPException(
+                status_code=404, detail=f"Conversation {conversation_id!r} not found."
+            )
+        try:
+            return repo.switch_conversation_leaf(conversation_id, req.leaf_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.delete("/api/conversations/{conversation_id}", response_model=ConversationDeleteResponse)
     def delete_conversation_rest(conversation_id: str) -> ConversationDeleteResponse:
