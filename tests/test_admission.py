@@ -610,3 +610,184 @@ def test_slot_redline_blocks_unfounded_zero_in_admission(tmp_path: Path) -> None
         "slot_redline:unfounded_zero_count" in p["reasons"]
         for p in res["view"]["pending_candidates"]
     )
+
+
+def test_initial_relation_aliases_enforce_slot_redlines(tmp_path: Path) -> None:
+    task = _base_task_input()
+    turns = {t["turn_id"]: t for t in task["turns"]}
+    ev2 = _make_evidence("e2", turns["T2"])  # smoke only, no zero casualties/trapped stated
+    proposal = {
+        "schema_version": "extraction_proposal.1",
+        "status": "proposed",
+        "structural_validation": "passed",
+        "semantic_validation": "not_performed",
+        "canonical_admission_performed": False,
+        "case_ref": deepcopy(task["case"]),
+        "extraction_status": "complete",
+        "completion_reason": None,
+        "subjects": [
+            {
+                "temp_id": "s_evt",
+                "subject_type": "event",
+                "label": "事件",
+                "parent_ref": None,
+                "evidence_refs": ["e2"],
+                "proposal_status": "proposed",
+                "review_status": "pending_admission",
+            },
+            {
+                "temp_id": "s_person",
+                "subject_type": "trapped_person",
+                "label": "人员",
+                "parent_ref": "s_evt",
+                "evidence_refs": ["e2"],
+                "proposal_status": "proposed",
+                "review_status": "pending_admission",
+            },
+        ],
+        "evidence": [ev2],
+        "candidates": [
+            _make_candidate(
+                "c_init_trap_zero",
+                "s_person",
+                "initial.trapped_count",
+                turns["T2"]["text"],
+                0,
+                ["e2"],
+                2,
+            ),
+            _make_candidate(
+                "c_init_inj_zero",
+                "s_person",
+                "initial.injured_count",
+                turns["T2"]["text"],
+                0,
+                ["e2"],
+                2,
+            ),
+            _make_candidate(
+                "c_init_smoke_fire",
+                "s_evt",
+                "initial.incident",
+                turns["T2"]["text"],
+                "已确认火灾",
+                ["e2"],
+                2,
+            ),
+        ],
+        "operations": [
+            {
+                "temp_id": "op_1",
+                "operation_type": "ADD",
+                "target_refs": [],
+                "new_candidate_ref": "c_init_trap_zero",
+                "evidence_refs": ["e2"],
+                "depends_on": [],
+                "time_relation": "not_applicable",
+                "reason": "bogus zero trapped",
+                "observed_turn": 2,
+            },
+            {
+                "temp_id": "op_2",
+                "operation_type": "ADD",
+                "target_refs": [],
+                "new_candidate_ref": "c_init_inj_zero",
+                "evidence_refs": ["e2"],
+                "depends_on": [],
+                "time_relation": "not_applicable",
+                "reason": "bogus zero injured",
+                "observed_turn": 2,
+            },
+            {
+                "temp_id": "op_3",
+                "operation_type": "ADD",
+                "target_refs": [],
+                "new_candidate_ref": "c_init_smoke_fire",
+                "evidence_refs": ["e2"],
+                "depends_on": [],
+                "time_relation": "not_applicable",
+                "reason": "smoke promoted to confirmed fire",
+                "observed_turn": 2,
+            },
+        ],
+        "issues": [],
+    }
+    res = admit_proposal(
+        task_input=task,
+        proposal=proposal,
+        knowledge=_empty_knowledge(),
+        db_path=tmp_path / "initial_redline.sqlite3",
+        batch_id="batch-init-redline",
+    )
+    assert res["view"]["current_facts"] == []
+    reasons_by_key = {
+        p["candidate"]["temp_id"]: p["reasons"] for p in res["view"]["pending_candidates"]
+    }
+    assert "slot_redline:unfounded_zero_count" in reasons_by_key["c_init_trap_zero"]
+    assert "slot_redline:unfounded_zero_count" in reasons_by_key["c_init_inj_zero"]
+    assert "slot_redline:inferred_confirmed_fire_from_smoke" in reasons_by_key["c_init_smoke_fire"]
+
+
+def test_unverified_bad_slice_evidence_never_leaks_into_view_or_timeline(tmp_path: Path) -> None:
+    task = _base_task_input()
+    turns = {t["turn_id"]: t for t in task["turns"]}
+    good_ev = _make_evidence("e_good", turns["T2"])
+    forged_ev = _make_evidence("e_forged", turns["T2"])
+    forged_ev["quote"] = "伪造引文：现场爆炸死亡10人"
+
+    proposal = {
+        "schema_version": "extraction_proposal.1",
+        "status": "proposed",
+        "structural_validation": "passed",
+        "semantic_validation": "not_performed",
+        "canonical_admission_performed": False,
+        "case_ref": deepcopy(task["case"]),
+        "extraction_status": "complete",
+        "completion_reason": None,
+        "subjects": [
+            {
+                "temp_id": "s1",
+                "subject_type": "incident_building",
+                "label": "青松小区3栋",
+                "parent_ref": None,
+                "evidence_refs": ["e_good"],
+                "proposal_status": "proposed",
+                "review_status": "pending_admission",
+            }
+        ],
+        "evidence": [good_ev, forged_ev],
+        "candidates": [
+            _make_candidate(
+                "c_floor", "s1", "incident_floor", turns["T2"]["text"], 4, ["e_good"], 2
+            )
+        ],
+        "operations": [
+            {
+                "temp_id": "op_good",
+                "operation_type": "ADD",
+                "target_refs": [],
+                "new_candidate_ref": "c_floor",
+                "evidence_refs": ["e_good"],
+                "depends_on": [],
+                "time_relation": "not_applicable",
+                "reason": "valid floor",
+                "observed_turn": 2,
+            }
+        ],
+        "issues": [],
+    }
+    db_path = tmp_path / "forged_ev.sqlite3"
+    res = admit_proposal(
+        task_input=task,
+        proposal=proposal,
+        knowledge=_empty_knowledge(),
+        db_path=db_path,
+        batch_id="batch-forged",
+    )
+    assert all(ev["location_status"] == "located" for ev in res["view"]["evidence"])
+    assert all("伪造引文" not in ev["quote"] for ev in res["view"]["evidence"])
+
+    repo = StorageRepository(db_path)
+    tl = repo.build_incident_timeline(task["case"]["incident_id"])
+    quotes = [q["quote"] for q in tl["timeline"][0]["details"]["quotes"]]
+    assert all("伪造引文" not in q for q in quotes)

@@ -276,8 +276,14 @@ def create_app(
         return {"conversations": convs, "count": len(convs)}
 
     @app.get("/api/conversations/{conversation_id}/messages")
-    def get_conversation_messages(conversation_id: str) -> dict[str, Any]:
-        msgs = repo.list_chat_messages(conversation_id)
+    def get_conversation_messages(
+        conversation_id: str,
+        leaf_id: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        try:
+            msgs = repo.list_chat_messages(conversation_id, leaf_id=leaf_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {
             "conversation_id": conversation_id,
             "messages": msgs,

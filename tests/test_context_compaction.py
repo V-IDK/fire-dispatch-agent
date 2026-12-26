@@ -774,3 +774,185 @@ def test_clean_standalone_import_order_has_no_circular_import() -> None:
         )
         assert proc.returncode == 0, f"Import failed for {stmt!r}: {proc.stderr}"
 
+
+def test_compaction_p1_fixes_data_dedup_user_coalesce_tokens_branch_and_force(
+    tmp_path: Path,
+) -> None:
+    # 1. compact_tool_output drops duplicate `data` markdown table (actual execute_sql key)
+    #    and preserves `sql_id` and `chart_count` scalar keys.
+    sql_payload = json.dumps(
+        {
+            "success": True,
+            "sql_id": "问7-1",
+            "result_name": "消防站统计",
+            "record_count": 40,
+            "data": "| 站名 | 在位 |\n|---|---|\n" + ("| 东城站 | 36 |\n" * 300),
+            "rows": [{"站名": f"站{i}", "在位": 30 + i} for i in range(40)],
+        },
+        ensure_ascii=False,
+    )
+    shrunk, meta = compact_tool_output(
+        sql_payload, max_chars=900, tool_name="execute_sql", entry_id="ENT_sql_1"
+    )
+    assert meta["compacted"] is True
+    assert len(shrunk) <= 900
+    parsed = json.loads(shrunk)
+    assert parsed["sql_id"] == "问7-1"
+    assert "data" not in parsed
+
+    chart_payload = json.dumps(
+        {
+            "success": True,
+            "chart_count": 2,
+            "charts": [{"title": "x" * 2000}],
+        },
+        ensure_ascii=False,
+    )
+    shrunk_chart, _ = compact_tool_output(chart_payload, max_chars=400, tool_name="submit_charts")
+    assert json.loads(shrunk_chart)["chart_count"] == 2
+
+    # 2. tokens_after stored in DB matches returned tokens_after & old-branch compact never
+    #    hijacks active_leaf_id; force=False respects trigger threshold.
+    db_path = seed_sandbox(tmp_path / "p1_compact.sqlite3")
+    settings = Settings(
+        _env_file=None,
+        mode="offline",
+        sandbox_db=db_path,
+        context_compact_trigger_tokens=5000,
+        context_keep_recent_turns=1,
+        historical_tool_output_max_chars=500,
+    )
+    repo = StorageRepository(db_path)
+    compactor = ContextCompactor(repo=repo, settings=settings)
+
+    conv_id = "conv_p1_verify"
+    repo.append_session_entry(
+        conversation_id=conv_id, entry_type="message", role="user", content="Q1", token_estimate=10
+    )
+    t1_a = repo.append_session_entry(
+        conversation_id=conv_id,
+        entry_type="message",
+        role="assistant",
+        content="A1",
+        token_estimate=10,
+    )
+    repo.append_session_entry(
+        conversation_id=conv_id, entry_type="message", role="user", content="Q2", token_estimate=10
+    )
+    repo.append_session_entry(
+        conversation_id=conv_id,
+        entry_type="message",
+        role="assistant",
+        content="",
+        payload={
+            "tool_calls": [
+                {
+                    "id": "tc_huge",
+                    "type": "function",
+                    "function": {"name": "execute_sql", "arguments": "{}"},
+                }
+            ]
+        },
+        token_estimate=20,
+    )
+    big_tool = json.dumps(
+        {"success": True, "rows": [{"v": "很长的文本" * 300} for _ in range(10)]},
+        ensure_ascii=False,
+    )
+    repo.append_session_entry(
+        conversation_id=conv_id,
+        entry_type="message",
+        role="tool",
+        content=big_tool,
+        payload={"tool_call_id": "tc_huge", "tool_name": "execute_sql"},
+        token_estimate=len(big_tool) // 2,
+    )
+    t2_a = repo.append_session_entry(
+        conversation_id=conv_id,
+        entry_type="message",
+        role="assistant",
+        content="A2",
+        token_estimate=10,
+    )
+
+    # Below threshold with force=False -> skipped cleanly
+    skipped = compactor.compact(conv_id, trigger="manual", force=False)
+    assert skipped["compacted"] is False
+
+    # Force compact -> DB tokens_after == returned tokens_after
+    cmp_res = compactor.compact(conv_id, trigger="manual", force=True)
+    assert cmp_res["compacted"] is True
+    tree = repo.get_session_tree(conv_id)
+    assert tree["compactions"][0]["tokens_after"] == cmp_res["tokens_after"]
+
+    # Compacting an older sibling leaf must NOT hijack active_leaf_id
+    current_active = repo.get_conversation(conv_id)["active_leaf_id"]  # type: ignore[index]
+    assert current_active == cmp_res["compaction_entry_id"]
+    sib_u = repo.append_session_entry(
+        conversation_id=conv_id,
+        entry_type="message",
+        role="user",
+        parent_id=t1_a["entry_id"],
+        content="分支Q2",
+        advance_leaf=False,
+    )
+    sib_a = repo.append_session_entry(
+        conversation_id=conv_id,
+        entry_type="message",
+        role="assistant",
+        parent_id=sib_u["entry_id"],
+        content="分支A2",
+        advance_leaf=False,
+    )
+    sib_cmp = compactor.compact(conv_id, leaf_id=sib_a["entry_id"], trigger="manual", force=True)
+    assert sib_cmp["compacted"] is True
+    assert repo.get_conversation(conv_id)["active_leaf_id"] == current_active  # type: ignore[index]
+    assert sib_cmp["active_leaf_id"] == current_active
+
+    # 3. compact_in_turn_messages coalesces consecutive `user` messages AND tightens single-step
+    #    oversized tool output.
+    proj_msgs = compactor.build_context(conv_id, leaf_id=cmp_res["compaction_entry_id"]).messages
+    llm_ready = compactor.compact_in_turn_messages(
+        [{"role": "system", "content": "sys"}, *proj_msgs, {"role": "user", "content": "Q3"}]
+    )
+    roles = [m["role"] for m in llm_ready]
+    assert not any(roles[i] == roles[i + 1] == "user" for i in range(len(roles) - 1))
+
+    single_step_huge = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "查一下"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "tc1",
+                    "type": "function",
+                    "function": {"name": "execute_sql", "arguments": "{}"},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "tc1", "content": "超大结果：" + ("详" * 4000)},
+    ]
+    tightened = compactor.compact_in_turn_messages(single_step_huge, max_tokens=500)
+    assert len(tightened[-1]["content"]) < len(single_step_huge[-1]["content"])
+
+    # 4. /api/conversations/{id}/messages reflects ONLY active branch after /branch switch
+    app = create_app(settings=settings, db_path=db_path, auto_seed=False)
+    client = TestClient(app)
+    r1 = client.post("/api/chat", json={"query": "近三年明湖市火灾警情总体趋势如何？"})
+    c_api = r1.json()["conversation_id"]
+    leaf1 = r1.json()["leaf_entry_id"]
+    client.post(
+        "/api/chat", json={"query": "哪些消防站人员在位不足？", "conversation_id": c_api}
+    )
+    client.post(f"/api/conversations/{c_api}/branch", json={"leaf_id": leaf1})
+    client.post(
+        "/api/chat", json={"query": "各站特种车辆配备情况如何？", "conversation_id": c_api}
+    )
+    msgs_resp = client.get(f"/api/conversations/{c_api}/messages").json()
+    user_qs = [m["content"] for m in msgs_resp["messages"] if m["role"] == "user"]
+    assert user_qs == ["近三年明湖市火灾警情总体趋势如何？", "各站特种车辆配备情况如何？"]
+    assert "哪些消防站人员在位不足？" not in user_qs
+    assert t2_a["entry_id"] != sib_a["entry_id"]
+

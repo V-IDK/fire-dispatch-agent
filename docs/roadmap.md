@@ -8,10 +8,10 @@
 
 | Field | Value |
 |---|---|
-| **Active Phase** | Completed v0.1 Baseline (Phases 0–4 Verified) |
+| **Active Phase** | Completed v0.1 Baseline + Post-v0.1 Hardening (Phases 0–4 + Timeline/Compaction/Audit Fixes Verified) |
 | **Completed Phases** | Phase 0, Phase 1, Phase 2, Phase 3, Phase 4 |
-| **Next Recommended Task** | Future Backlog — Optional local ASR (`faster-whisper`) + speaker diarization (`sherpa-onnx`) runtime plugin |
-| **Last Updated** | 2026-12-21 |
+| **Next Recommended Task** | Future Backlog — Optional speaker diarization plugin (`sherpa-onnx`) or frontend web UI consuming `/api/chat/stream` |
+| **Last Updated** | 2026-12-26 |
 
 ---
 
@@ -87,7 +87,10 @@
 
 ---
 
-## Future Backlog (Out of Scope for v0.1)
-- Optional local ASR (`faster-whisper`) + speaker diarization (`sherpa-onnx`) runtime plugin
-- [x] Cross-cutting span tracing (`observability/`) across intake, admission, RAG, LLM, and ReAct tool calls (with JSONL export, `/api/traces` inspection, and optional OpenTelemetry bridge)
+## Future Backlog & Post-v0.1 Enhancements
+- [x] Cross-cutting span tracing (`observability/`) across intake, admission, RAG, LLM, and ReAct tool calls (with JSONL persistence/hydration, `/api/traces` inspection, and optional OpenTelemetry bridge)
+- [x] Unified multi-source situation timeline (`caller_unverified` / `group_live` / `field_confirmed`) and non-destructive upstream-to-`incidents` projection
+- [x] Pi-inspired append-only session tree compaction (`session_entries` + `active_leaf_id`), tool-output pruning, and branch-aware `/api/conversations/{id}/messages|tree|compact|branch` endpoints
+- [x] Full-repo P0/P1/P2 audit hardening (`initial.*` → 23-slot red lines, located-only evidence filtering, SQL domain-table allowlist, `A_v2` intake contract gate, multi-segment `state_version` progression, dynamic SQL time windows, and live streaming tool-prelude isolation)
+- Optional local speaker diarization runtime plugin (e.g. `sherpa-onnx`) feeding `align_speaker_id` / `transcribe_audio_to_task_input`
 - Optional frontend web UI consuming `/api/chat/stream`

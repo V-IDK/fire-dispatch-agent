@@ -29,6 +29,17 @@
         "cutoff_turn": {
           "type": "integer",
           "minimum": 1
+        },
+        "police_number": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -80,6 +91,17 @@
         "source_segment_index": {
           "type": "integer",
           "minimum": 1
+        },
+        "speaker_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "role": {
           "enum": [
@@ -410,6 +432,17 @@
         "object_type": {
           "const": "task_input"
         },
+        "initial_report_profile": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "case": {
           "$ref": "#/$defs/case"
         },
@@ -472,15 +505,7 @@
         "schema_version",
         "object_type",
         "case",
-        "turn_unit_kind",
-        "turns",
-        "source_refs",
-        "normalization_version",
-        "anonymization_version",
-        "role_status",
-        "knowledge_release_ref",
-        "metadata",
-        "quality"
+        "turns"
       ],
       "additionalProperties": false
     },

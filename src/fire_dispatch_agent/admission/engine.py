@@ -24,7 +24,11 @@ from fire_dispatch_agent.admission.evidence import (
     verify_case_identity,
     verify_evidence_slices,
 )
-from fire_dispatch_agent.admission.slots import load_field_definitions, validate_slot_redlines
+from fire_dispatch_agent.admission.slots import (
+    load_field_definitions,
+    resolve_slot_name,
+    validate_slot_redlines,
+)
 from fire_dispatch_agent.storage.repository import StorageRepository
 
 OPERATION_TYPES = (
@@ -166,6 +170,7 @@ def execute_admission(
     batch_id: str,
     evidence_problems: dict[str, list[str]],
     turn_map: dict[str, dict[str, Any]],
+    state_version: int = 1,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Execute the 7-operation DAG deterministically and return `(state, execution)`."""
     case = task_input["case"]
@@ -174,7 +179,7 @@ def execute_admission(
     state: dict[str, Any] = {
         "schema_version": "admission_state.1",
         "case_ref": deepcopy(case),
-        "state_version": 1,
+        "state_version": max(1, int(state_version)),
         "subjects": [],
         "evidence": [],
         "facts": [],
@@ -307,13 +312,15 @@ def execute_admission(
         if temp_id not in creators:
             reasons.append("observation_without_fact_operation")
 
-        # 23-slot anti-hallucination red-line guard (when relation matches a 23-slot field)
+        # 23-slot anti-hallucination red-line guard (covering both direct 23-slot names and
+        # mapped `initial.*` upstream relations so `null != 0` / smoke != fire cannot be bypassed)
         relation_name = candidate.get("relation", "")
-        if relation_name in slot_rules:
+        mapped_slot, is_initial_alias = resolve_slot_name(relation_name, rules=slot_rules)
+        if mapped_slot is not None:
             subj = subjects.get(candidate.get("subject_ref", ""))
             quotes = [evidences[r]["quote"] for r in refs if r in evidences]
             redlines = validate_slot_redlines(
-                relation_name,
+                mapped_slot,
                 subject_type=subj.get("subject_type") if subj else None,
                 normalized_value=candidate.get("proposed_value"),
                 raw_value=candidate.get("raw_value"),
@@ -321,6 +328,7 @@ def execute_admission(
                 epistemic=candidate.get("epistemic", "asserted"),
                 speech_act=candidate.get("speech_act", "statement"),
                 quotes=quotes,
+                check_subject_type=not is_initial_alias,
                 rules=slot_rules,
             )
             reasons.extend(f"slot_redline:{code}" for code in redlines)
@@ -469,7 +477,10 @@ def execute_admission(
                 and not subject_ambiguous(x["subject_id"])
             ],
             "evidence": [
-                deepcopy(x) for x in all_evidence if x["turn_index"] <= op["observed_turn"]
+                deepcopy(x)
+                for x in all_evidence
+                if x["turn_index"] <= op["observed_turn"]
+                and x.get("location_status") == "located"
             ],
             "facts_added": [],
             "fact_changes": [],
@@ -719,6 +730,8 @@ def admit_proposal(
     call_id = case["call_id"]
     effective_batch_id = batch_id or f"batch-{datetime.now(UTC).strftime('%Y%m%d%H%M%S%f')}"
 
+    repo = StorageRepository(db_path)
+    state_version = repo.get_batch_state_version(call_id, effective_batch_id)
     evidence_problems, turn_map = verify_evidence_slices(prepared, task_input)
     state, execution = execute_admission(
         task_input=task_input,
@@ -727,6 +740,7 @@ def admit_proposal(
         batch_id=effective_batch_id,
         evidence_problems=evidence_problems,
         turn_map=turn_map,
+        state_version=state_version,
     )
 
     request_hash = canonical_hash(
@@ -738,7 +752,6 @@ def admit_proposal(
         }
     )
 
-    repo = StorageRepository(db_path)
     replayed_state = repo.commit_admission_batch(
         incident_id=incident_id,
         call_id=call_id,

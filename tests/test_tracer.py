@@ -407,3 +407,48 @@ def test_llm_reasoning_tokens_and_chars_are_recorded_in_spans_and_trace_summary(
     assert llm_node["attributes"]["llm.reasoning_tokens"] == 38
     assert llm_node["attributes"]["llm.reasoning_chars"] == len("先逐条核对字段约束再输出")
     assert llm_node["attributes"]["llm.reasoning_effort"] == "low"
+
+
+def test_tracer_p1_fixes_template_id_disabled_none_and_jsonl_hydration(tmp_path: Path) -> None:
+    from fire_dispatch_agent.observability import build_tracer_from_settings
+
+    # 1. reporting.initial_report span records non-null report.template_id
+    db_path = tmp_path / "trace_p1.sqlite3"
+    jsonl_path = tmp_path / "persisted_traces.jsonl"
+    settings = Settings(
+        _env_file=None,
+        mode="offline",
+        sandbox_db=db_path,
+        trace_enabled=True,
+        trace_path=jsonl_path,
+    )
+    tracer1 = build_tracer_from_settings(settings)
+    task_input = json.loads(
+        (FIXTURES_DIR / "call_fire_residential.json").read_text(encoding="utf-8")
+    )
+    with use_tracer(tracer1):
+        res = run_intake_pipeline(task_input, close=True, settings=settings, db_path=db_path)
+
+    trace_id = res["trace_id"]
+    assert trace_id is not None
+    rep_spans = [
+        s for s in tracer1.store.get_spans(trace_id) if s.name == "reporting.initial_report"
+    ]
+    assert rep_spans and rep_spans[0].attributes["report.template_id"] == "T001"
+
+    # 2. Corrupted JSONL line is skipped gracefully and persisted traces hydrate across restarts
+    with jsonl_path.open("a", encoding="utf-8") as stream:
+        stream.write("{broken_json_line\n")
+    tracer2 = build_tracer_from_settings(settings)
+    hydrated_tree = tracer2.store.get_trace_tree(trace_id)
+    assert hydrated_tree is not None
+    assert hydrated_tree["summary"]["root_name"] == "intake.pipeline"
+
+    # 3. Disabled tracer yields trace_id=None (never empty string "")
+    disabled_tracer = Tracer(enabled=False)
+    seed_sandbox(db_path)
+    with use_tracer(disabled_tracer):
+        cmd_res = CommandAgent(settings=settings, db_path=db_path).ask(
+            "近三年明湖市火灾警情总体趋势如何？"
+        )
+    assert cmd_res.trace_id is None

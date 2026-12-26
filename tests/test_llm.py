@@ -829,3 +829,31 @@ def test_reasoning_effort_included_only_when_configured() -> None:
 
     assert "reasoning_effort" not in seen[0]
     assert seen[1]["reasoning_effort"] == "low"
+
+
+def test_stream_options_flag_not_poisoned_by_unrelated_400() -> None:
+    call_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        return httpx.Response(400, text="context_length_exceeded")
+
+    settings = Settings(
+        _env_file=None,
+        mode="live",
+        llm_base_url="https://mock.local/v1",
+        llm_api_key="mock-key",
+        llm_model="stream-m",
+        llm_max_retries=0,
+        llm_retry_base_delay=0.0,
+    )
+    client = OpenAICompatibleClient(
+        settings,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    with pytest.raises(httpx.HTTPStatusError):
+        list(client.stream_complete([{"role": "user", "content": "too long"}], stage="probe"))
+
+    assert call_count == 2  # tried once with stream_options, once without, both failed 400
+    assert client._supports_stream_options is True  # NOT poisoned by unrelated 400!

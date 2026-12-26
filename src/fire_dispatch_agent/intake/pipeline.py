@@ -18,9 +18,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from fire_dispatch_agent.admission.contracts import canonical_hash
+from fire_dispatch_agent.admission.contracts import assert_valid, canonical_hash
 from fire_dispatch_agent.admission.engine import admit_proposal
-from fire_dispatch_agent.admission.errors import AdmissionError
+from fire_dispatch_agent.admission.errors import AdmissionError, ContractValidationError
 from fire_dispatch_agent.admission.evidence import use_turn_ids
 from fire_dispatch_agent.config import Settings, get_settings
 from fire_dispatch_agent.intake.proposal import (
@@ -152,6 +152,10 @@ def run_intake_pipeline(
                 "Sealing (close=True) requires case.cutoff_id == 'end'",
                 code="close_requires_end",
             )
+        try:
+            assert_valid(working_task, project_root=cfg.project_root)
+        except ContractValidationError as exc:
+            raise AdmissionError(str(exc), code="invalid_input") from exc
 
         tracer = get_tracer()
         with tracer.start_span(
@@ -187,8 +191,8 @@ def run_intake_pipeline(
             root_span.set_attribute("run_id", effective_run_id)
 
             if checkpoint and checkpoint.get("closed") and not text_grew and close:
-                existing_views = repo.get_incident_views(incident_id)
-                existing_reports = repo.get_incident_reports(incident_id)
+                existing_views = repo.get_incident_views(incident_id, call_id=call_id)
+                existing_reports = repo.get_incident_reports(incident_id, call_id=call_id)
                 root_span.set_attribute("intake.reused_closed", True)
                 return {
                     "status": checkpoint.get("last_status", "applied"),
@@ -314,10 +318,13 @@ def run_intake_pipeline(
                         call_label=call_label or call_id,
                         handoff_status=handoff_status,
                     )
+                    resolved_template_id = report_result.get("template_id") or (
+                        report_result.get("routing") or {}
+                    ).get("template_id")
                     rep_span.set_attributes(
                         {
                             "report.handoff_status": handoff_status,
-                            "report.template_id": report_result.get("template_id"),
+                            "report.template_id": resolved_template_id,
                             "report.review_check_count": len(
                                 report_result.get("review_checks", [])
                             ),

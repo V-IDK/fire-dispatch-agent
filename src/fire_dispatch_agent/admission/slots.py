@@ -28,6 +28,31 @@ CASUALTY_OR_PERSON_COUNT_SLOTS = frozenset(
 CIVILIAN_CASUALTY_SLOTS = frozenset({"civilian_injured_count", "civilian_dead_count"})
 TEAM_CASUALTY_SLOTS = frozenset({"team_injured_count", "team_dead_count"})
 
+# Maps `initial_fields.1` upstream relations to their canonical 23-slot red-line rules so
+# anti-hallucination guards (`null != 0`, smoke != confirmed fire, type/bounds) cannot be
+# bypassed by `initial.*` relation names.
+INITIAL_RELATION_SLOT_MAP: dict[str, str] = {
+    "initial.trapped_count": "trapped_count",
+    "initial.injured_count": "civilian_injured_count",
+    "initial.location": "incident_address",
+    "initial.incident": "event_type",
+}
+
+
+def resolve_slot_name(
+    relation: str,
+    *,
+    rules: Mapping[str, SlotRule] | None = None,
+) -> tuple[str | None, bool]:
+    """Resolve a candidate `relation` to `(canonical_slot, is_initial_alias)`."""
+    dictionary = rules if rules is not None else load_field_definitions()
+    if relation in dictionary:
+        return relation, False
+    mapped = INITIAL_RELATION_SLOT_MAP.get(relation)
+    if mapped and mapped in dictionary:
+        return mapped, True
+    return None, False
+
 _ZERO_EVIDENCE_RE = re.compile(
     r"(?:^|[^\d.])0(?![\d.])|零|没有(?:人|受伤|伤亡|被困|死亡)|无(?:人|伤亡|人员伤亡|被困|受伤|死亡)|没人",
     re.IGNORECASE,
@@ -102,6 +127,7 @@ def validate_slot_redlines(
     epistemic: str = "asserted",
     speech_act: str = "statement",
     quotes: list[str] | None = None,
+    check_subject_type: bool = True,
     rules: Mapping[str, SlotRule] | None = None,
 ) -> list[str]:
     """Check 23-slot domain anti-hallucination red lines; return violation reason codes."""
@@ -116,7 +142,11 @@ def validate_slot_redlines(
         combined_quote = raw_value
 
     # 1. Subject type compatibility (when subject_type is declared in the 23-slot taxonomy)
-    if subject_type and subject_type in {s for r in dictionary.values() for s in r.subject_types}:
+    if (
+        check_subject_type
+        and subject_type
+        and subject_type in {s for r in dictionary.values() for s in r.subject_types}
+    ):
         if subject_type not in rule.subject_types:
             violations.append("slot_subject_type_mismatch")
 

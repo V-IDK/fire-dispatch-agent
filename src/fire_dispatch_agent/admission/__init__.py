@@ -28,8 +28,10 @@ from fire_dispatch_agent.admission.evidence import (
     verify_evidence_slices,
 )
 from fire_dispatch_agent.admission.slots import (
+    INITIAL_RELATION_SLOT_MAP,
     SlotRule,
     load_field_definitions,
+    resolve_slot_name,
     validate_slot_redlines,
 )
 
@@ -37,6 +39,7 @@ __all__ = [
     "ADVISORY_ISSUES",
     "AdmissionError",
     "ContractValidationError",
+    "INITIAL_RELATION_SLOT_MAP",
     "OPERATION_TYPES",
     "SlotRule",
     "StateConflictError",
@@ -48,6 +51,7 @@ __all__ = [
     "json_dumps_canonical",
     "load_field_definitions",
     "materialize_for_admission",
+    "resolve_slot_name",
     "strict_json_loads",
     "topological_order",
     "use_turn_ids",

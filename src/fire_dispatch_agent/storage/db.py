@@ -22,6 +22,9 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
     conv_cols = {row[1] for row in conn.execute("PRAGMA table_info(conversations)").fetchall()}
     if conv_cols and "active_leaf_id" not in conv_cols:
         conn.execute("ALTER TABLE conversations ADD COLUMN active_leaf_id TEXT")
+    msg_cols = {row[1] for row in conn.execute("PRAGMA table_info(chat_messages)").fetchall()}
+    if msg_cols and "turn_id" not in msg_cols:
+        conn.execute("ALTER TABLE chat_messages ADD COLUMN turn_id TEXT")
 
 
 def init_database(db_path: str | Path) -> Path:

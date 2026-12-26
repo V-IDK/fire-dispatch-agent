@@ -126,3 +126,86 @@ def test_render_initial_report_outputs_t001_and_t005_markdown() -> None:
     assert "| 报告模板 | T005 |" in md
     assert "| 被困人数 | 未取得明确人数 |" in md
     assert "## 重点待核" in md
+
+
+def test_build_automatic_initial_fields_supports_multi_evidence_context_turns() -> None:
+    from fire_dispatch_agent.reporting.renderer import build_automatic_initial_fields
+
+    case = {
+        "incident_id": "INC_CTX_1",
+        "call_id": "CALL_CTX_1",
+        "text_version": "text_v1_ctx",
+        "content_hash": "a" * 64,
+        "cutoff_id": "end",
+        "cutoff_turn": 2,
+    }
+    task_input = {
+        "schema_version": "A_v2_candidate.1",
+        "object_type": "task_input",
+        "case": case,
+        "turns": [
+            {
+                "turn_id": "T1",
+                "turn_index": 1,
+                "source_segment_index": 1,
+                "role": "dispatcher",
+                "text": "里面有几个人被困？",
+                "start_time": 0.0,
+                "end_time": 2.0,
+            },
+            {
+                "turn_id": "T2",
+                "turn_index": 2,
+                "source_segment_index": 2,
+                "role": "caller",
+                "text": "有2个人被困在里面。",
+                "start_time": 2.5,
+                "end_time": 5.0,
+            },
+        ],
+    }
+    view = {
+        "schema_version": "reportable_view.1",
+        "case_ref": case,
+        "state_version": 1,
+        "current_facts": [
+            {
+                "fact_id": "F_1",
+                "relation": "initial.trapped_count",
+                "speech_act": "answer",
+                "normalization_basis": {"kind": "literal", "refs": [], "explanation": "原话"},
+                "evidence_refs": ["E_Q", "E_A"],  # Question turn first, answer turn second!
+                "proposed_value": 2,
+                "polarity": "positive",
+                "epistemic": "asserted",
+            }
+        ],
+        "unresolved_facts": [],
+        "disputed_facts": [],
+        "pending_candidates": [],
+        "evidence": [
+            {
+                "evidence_id": "E_Q",
+                "turn_id": "T1",
+                "start": 0,
+                "end": 9,
+                "quote": "里面有几个人被困？",
+                "source_kind": "dispatcher",
+                "location_status": "located",
+            },
+            {
+                "evidence_id": "E_A",
+                "turn_id": "T2",
+                "start": 0,
+                "end": 10,
+                "quote": "有2个人被困在里面。",
+                "source_kind": "caller",
+                "location_status": "located",
+            },
+        ],
+    }
+    plan = build_automatic_initial_fields(view, task_input)
+    trapped = plan["fields"]["trapped_count"]
+    assert trapped["status"] == "reported"
+    assert trapped["value"] == 2
+    assert [ev["turn_id"] for ev in trapped["evidence"]] == ["T1", "T2"]

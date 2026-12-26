@@ -14,6 +14,7 @@ from fire_dispatch_agent.command.memory import (
     ProjectedContext,
     build_deterministic_compaction_summary,
     build_session_context,
+    coalesce_consecutive_user_messages,
     compact_tool_call_arguments,
     compact_tool_output,
     estimate_message_tokens,
@@ -44,6 +45,7 @@ from fire_dispatch_agent.command.sql_catalog import (
     strip_leading_comments,
 )
 from fire_dispatch_agent.command.sql_guard import (
+    DEFAULT_ALLOWED_SQL_TABLES,
     SQLQueryResult,
     UnsafeSQLError,
     execute_readonly_sql,
@@ -67,6 +69,7 @@ __all__ = [
     "CommandToolset",
     "CompactionPlan",
     "ContextCompactor",
+    "DEFAULT_ALLOWED_SQL_TABLES",
     "GuideQuestionMatcher",
     "MessageTrimHook",
     "ProjectedContext",
@@ -83,6 +86,7 @@ __all__ = [
     "bind_incident_parameters",
     "build_deterministic_compaction_summary",
     "build_session_context",
+    "coalesce_consecutive_user_messages",
     "compact_tool_call_arguments",
     "compact_tool_output",
     "estimate_message_tokens",

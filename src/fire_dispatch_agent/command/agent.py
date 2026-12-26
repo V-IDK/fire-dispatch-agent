@@ -419,6 +419,9 @@ class CommandAgent:
                     },
                 )
             else:
+                if route.kb_result is not None:
+                    session.kb_cache[query.strip()] = route.kb_result
+                    session.kb_result = route.kb_result
                 yield AgentEvent(
                     "thinking",
                     {"text": f"路由进入本地混合知识库兜底（{route.tier}）", "progress": 10},
@@ -519,6 +522,7 @@ class CommandAgent:
                 result_sets=session.result_sets or None,
                 charts=session.charts or None,
                 incident_id=clean_incident,
+                turn_id=turn_id,
             )
             root_span.set_attributes(
                 {
@@ -540,6 +544,7 @@ class CommandAgent:
                     "compaction": session.compaction_result,
                     "route_tier": route.tier,
                     "scenario_id": session.scenario_id,
+                    "answer": final_answer,
                     "thinking": full_thinking,
                     "result_sets": session.result_sets,
                     "charts": session.charts,
@@ -674,6 +679,9 @@ class CommandAgent:
                     },
                 )
             else:
+                if route.kb_result is not None:
+                    session.kb_cache[query.strip()] = route.kb_result
+                    session.kb_result = route.kb_result
                 yield AgentEvent(
                     "thinking",
                     {"text": f"路由进入本地混合知识库兜底（{route.tier}）", "progress": 10},
@@ -796,6 +804,7 @@ class CommandAgent:
                 result_sets=session.result_sets or None,
                 charts=session.charts or None,
                 incident_id=clean_incident,
+                turn_id=turn_id,
             )
             root_span.set_attributes(
                 {
@@ -817,6 +826,7 @@ class CommandAgent:
                     "compaction": session.compaction_result,
                     "route_tier": route.tier,
                     "scenario_id": session.scenario_id,
+                    "answer": final_answer,
                     "thinking": full_thinking,
                     "result_sets": session.result_sets,
                     "charts": session.charts,
@@ -854,7 +864,11 @@ class CommandAgent:
             {},
         )
         return CommandResponse(
-            answer="".join(answer_chunks),
+            answer=(
+                str(complete_data["answer"])
+                if "answer" in complete_data and complete_data["answer"] is not None
+                else "".join(answer_chunks)
+            ),
             thinking=str(complete_data.get("thinking") or ""),
             conversation_id=str(complete_data.get("conversation_id") or conversation_id or ""),
             incident_id=complete_data.get("incident_id"),
@@ -945,7 +959,7 @@ class CommandAgent:
                     trimmed = self.trim_hook.trim(messages)
                 progress = min(20 + step * 10, 90)
                 resp: Any = None
-                streamed_content = False
+                step_content_deltas: list[str] = []
 
                 if supports_stream:
                     for chunk in self.llm_client.stream_complete(
@@ -960,11 +974,9 @@ class CommandAgent:
                                 {"text": chunk.delta, "delta": True, "progress": progress},
                             )
                         elif chunk.event_type == "content" and chunk.delta:
-                            streamed_content = True
-                            yield AgentEvent(
-                                "answer",
-                                {"text": chunk.delta, "delta": True, "progress": 95},
-                            )
+                            # Buffer content deltas until tool_calls vs final stop is resolved so
+                            # tool-prelude text never contaminates `answer` events.
+                            step_content_deltas.append(chunk.delta)
                         elif chunk.event_type == "final":
                             resp = chunk.response
                     if resp is None:  # pragma: no cover - defensive
@@ -994,14 +1006,13 @@ class CommandAgent:
                 if resp.tool_calls:
                     if resp.content.strip():
                         session.add_thinking(resp.content.strip())
-                        if not streamed_content:
-                            yield AgentEvent(
-                                "thinking",
-                                {
-                                    "text": resp.content.strip(),
-                                    "progress": min(25 + step * 10, 90),
-                                },
-                            )
+                        yield AgentEvent(
+                            "thinking",
+                            {
+                                "text": resp.content.strip(),
+                                "progress": min(25 + step * 10, 90),
+                            },
+                        )
                     asst_tool_msg = self._build_assistant_tool_message(resp)
                     asst_tc_entry = self.repo.append_session_entry(
                         conversation_id=conversation_id,
@@ -1063,7 +1074,13 @@ class CommandAgent:
                     continue
 
                 final_answer = resp.content.strip() or "已完成查询。"
-                if not streamed_content:
+                if step_content_deltas:
+                    for delta_text in step_content_deltas:
+                        yield AgentEvent(
+                            "answer",
+                            {"text": delta_text, "delta": True, "progress": 95},
+                        )
+                else:
                     yield AgentEvent("answer", {"text": final_answer, "progress": 95})
                 return final_answer
 
@@ -1124,10 +1141,9 @@ class CommandAgent:
                     trimmed = self.trim_hook.trim(messages)
                 progress = min(20 + step * 10, 90)
                 resp: Any = None
-                streamed_content = False
+                step_content_parts: list[str] = []
 
                 if supports_astream:
-                    step_content_parts: list[str] = []
                     async for chunk in self.llm_client.astream_complete(
                         trimmed,
                         stage="command_react",
@@ -1140,18 +1156,11 @@ class CommandAgent:
                                 {"text": chunk.delta, "delta": True, "progress": progress},
                             )
                         elif chunk.event_type == "content" and chunk.delta:
-                            streamed_content = True
                             step_content_parts.append(chunk.delta)
-                            yield AgentEvent(
-                                "answer",
-                                {"text": chunk.delta, "delta": True, "progress": 95},
-                            )
                         elif chunk.event_type == "final":
                             resp = chunk.response
                     if resp is not None and resp.reasoning_content:
                         session.add_thinking(resp.reasoning_content)
-                    if resp is not None and not resp.tool_calls and step_content_parts:
-                        answer_parts.extend(step_content_parts)
                 else:
                     resp = await asyncio.to_thread(
                         self.llm_client.complete,
@@ -1174,14 +1183,13 @@ class CommandAgent:
                 if resp.tool_calls:
                     if resp.content.strip():
                         session.add_thinking(resp.content.strip())
-                        if not streamed_content:
-                            yield AgentEvent(
-                                "thinking",
-                                {
-                                    "text": resp.content.strip(),
-                                    "progress": min(25 + step * 10, 90),
-                                },
-                            )
+                        yield AgentEvent(
+                            "thinking",
+                            {
+                                "text": resp.content.strip(),
+                                "progress": min(25 + step * 10, 90),
+                            },
+                        )
                     asst_tool_msg = self._build_assistant_tool_message(resp)
                     asst_tc_entry = await asyncio.to_thread(
                         self.repo.append_session_entry,
@@ -1247,7 +1255,14 @@ class CommandAgent:
                     continue
 
                 final_answer = resp.content.strip() or "已完成查询。"
-                if not streamed_content:
+                if step_content_parts:
+                    answer_parts.extend(step_content_parts)
+                    for delta_text in step_content_parts:
+                        yield AgentEvent(
+                            "answer",
+                            {"text": delta_text, "delta": True, "progress": 95},
+                        )
+                else:
                     answer_parts.append(final_answer)
                     yield AgentEvent("answer", {"text": final_answer, "progress": 95})
                 return
@@ -1502,20 +1517,36 @@ class CommandAgent:
             )
             hyd_rows = hyd_res.get("rows", [])
             sta_rows = sta_res.get("rows", [])
-            normal_hyds = [h for h in hyd_rows if h.get("状态") == "正常"]
-            hyd_desc = "、".join(
-                f"{h['消火栓编号']}（{h['位置']}，约{int(h['估算距离米'])}米，{h['状态']}，水压{h['水压MPa']}MPa）"
-                for h in hyd_rows
+            sandbox_inc = timeline.get("sandbox_incident") or {}
+            missing_coords = (
+                sandbox_inc.get("lat") is None or sandbox_inc.get("lon") is None
             )
-            sta_desc = "、".join(
-                f"{s['消防站名称']}（约{int(s['估算距离米'])}米，在位{s['在位人数']}人，可用{s['可用车辆数']}车）"
-                for s in sta_rows[:3]
-            )
-            parts.append(
-                f"周边500米内共查到 {len(hyd_rows)} 个市政消火栓"
-                f"（其中正常可用 {len(normal_hyds)} 个）：{hyd_desc or '无'}。"
-            )
-            parts.append(f"周边最近的消防救援站：{sta_desc or '无'}。")
+            if not hyd_rows and not sta_rows and missing_coords:
+                parts.append(
+                    "当前警情尚未录入经纬度坐标，暂无法按半径检索周边500米消火栓与最近消防站，"
+                    "请先核实事发定位坐标。"
+                )
+            else:
+                def _fmt_dist(row: dict[str, Any]) -> str:
+                    dist = row.get("估算距离米")
+                    return f"约{int(dist)}米" if dist is not None else "距离待核"
+
+                normal_hyds = [h for h in hyd_rows if h.get("状态") == "正常"]
+                hyd_desc = "、".join(
+                    f"{h['消火栓编号']}（{h['位置']}，{_fmt_dist(h)}，"
+                    f"{h['状态']}，水压{h['水压MPa']}MPa）"
+                    for h in hyd_rows
+                )
+                sta_desc = "、".join(
+                    f"{s['消防站名称']}（{_fmt_dist(s)}，"
+                    f"在位{s['在位人数']}人，可用{s['可用车辆数']}车）"
+                    for s in sta_rows[:3]
+                )
+                parts.append(
+                    f"周边500米内共查到 {len(hyd_rows)} 个市政消火栓"
+                    f"（其中正常可用 {len(normal_hyds)} 个）：{hyd_desc or '无'}。"
+                )
+                parts.append(f"周边最近的消防救援站：{sta_desc or '无'}。")
 
         # Subcase D2: Trapped / casualties / caller verbatim quotes / pending verification
         if wants_verification:

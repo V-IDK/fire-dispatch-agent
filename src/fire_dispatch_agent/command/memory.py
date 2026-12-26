@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import uuid
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any
@@ -53,7 +54,7 @@ _ESSENTIAL_TOOL_SCALAR_KEYS = (
     "message_count",
     "media_count",
     "intent",
-    "submitted_count",
+    "chart_count",
     "table_count",
 )
 
@@ -262,20 +263,30 @@ def compact_tool_output(
         parsed = None
 
     if isinstance(parsed, dict):
-        profiles = (
-            (5, 3, max(240, max_chars // 4), False),
-            (3, 2, max(160, max_chars // 6), False),
-            (2, 1, max(100, max_chars // 10), True),
-            (1, 1, 80, True),
+        has_dup_table = isinstance(parsed.get("rows"), list) and (
+            isinstance(parsed.get("markdown_table"), str) or isinstance(parsed.get("data"), str)
         )
-        for l_head, l_tail, s_max, drop_dup_table in profiles:
-            candidate_obj = (
-                {k: v for k, v in parsed.items() if k != "markdown_table"}
-                if (drop_dup_table and "rows" in parsed and "markdown_table" in parsed)
-                else parsed
-            )
+        base_obj = (
+            {
+                k: v
+                for k, v in parsed.items()
+                if not (
+                    (k == "markdown_table" and isinstance(v, str))
+                    or (k == "data" and isinstance(v, str))
+                )
+            }
+            if has_dup_table
+            else parsed
+        )
+        profiles = (
+            (5, 3, max(240, max_chars // 4)),
+            (3, 2, max(160, max_chars // 6)),
+            (2, 1, max(100, max_chars // 10)),
+            (1, 1, 80),
+        )
+        for l_head, l_tail, s_max in profiles:
             shrunk = _compact_json_value(
-                candidate_obj, list_head=l_head, list_tail=l_tail, str_max=s_max
+                base_obj, list_head=l_head, list_tail=l_tail, str_max=s_max
             )
             if isinstance(shrunk, dict):
                 shrunk["_tool_output_compacted"] = True
@@ -533,6 +544,37 @@ def sanitize_message_sequence(messages: list[dict[str, Any]]) -> list[dict[str, 
         idx += 1
 
     return cleaned
+
+
+def coalesce_consecutive_user_messages(
+    messages: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Merge adjacent `role == 'user'` messages so strict chat-template providers never 400.
+
+    Preserves entry-level projection in `build_session_context()` while ensuring the final
+    request payload sent to live OpenAI-compatible APIs alternates cleanly without back-to-back
+    user turns (e.g. `[compaction_summary(user), kept_turn(user)]`).
+    """
+    merged: list[dict[str, Any]] = []
+    for msg in messages:
+        copied = deepcopy(msg)
+        if (
+            copied.get("role") == "user"
+            and merged
+            and merged[-1].get("role") == "user"
+            and isinstance(merged[-1].get("content"), str)
+            and isinstance(copied.get("content"), str)
+        ):
+            prev_text = merged[-1]["content"].strip()
+            curr_text = copied["content"].strip()
+            merged[-1]["content"] = (
+                f"{prev_text}\n\n{curr_text}"
+                if (prev_text and curr_text)
+                else (prev_text or curr_text)
+            )
+        else:
+            merged.append(copied)
+    return merged
 
 
 def _entry_to_llm_message(
@@ -1149,17 +1191,45 @@ class ContextCompactor:
         summary_text: str,
         details: dict[str, Any],
         trigger: str,
+        advance_leaf: bool = True,
     ) -> dict[str, Any]:
         compacted_ids = [str(e["entry_id"]) for e in plan.compacted_entries]
         summary_tokens = estimate_tokens(summary_text)
-        approx_after = summary_tokens + sum(estimate_entry_tokens(e) for e in plan.tail_entries)
+        cmp_entry_id = f"CMP_{uuid.uuid4().hex[:12]}"
+
+        # Compute exact post-compaction projected token count (matching build_session_context)
+        # before persistence so SQLite `payload.tokens_after` equals returned `tokens_after`.
+        tail_msgs = sanitize_message_sequence(
+            [
+                _entry_to_llm_message(
+                    e,
+                    historical_tool_output_max_chars=self.settings.historical_tool_output_max_chars,
+                    tool_args_max_chars=self.settings.tool_args_max_chars,
+                )
+                for e in plan.tail_entries
+            ]
+        )
+        preview_entry = {
+            "entry_id": cmp_entry_id,
+            "entry_type": "compaction",
+            "content": summary_text,
+            "payload": {
+                "first_kept_entry_id": plan.first_kept_entry_id,
+                "compacted_entry_ids": compacted_ids,
+                "previous_compaction_id": plan.previous_compaction_id,
+            },
+        }
+        exact_tokens_after = estimate_message_tokens(
+            format_compaction_summary_message(preview_entry)
+        ) + sum(estimate_message_tokens(m) for m in tail_msgs)
+
         payload = {
             "first_kept_entry_id": plan.first_kept_entry_id,
             "compacted_entry_ids": compacted_ids,
             "previous_compaction_id": plan.previous_compaction_id,
             "is_split_turn": plan.is_split_turn,
             "tokens_before": plan.tokens_before,
-            "tokens_after": approx_after,
+            "tokens_after": exact_tokens_after,
             "trigger": trigger,
             "details": details,
         }
@@ -1173,9 +1243,11 @@ class ContextCompactor:
             content=summary_text,
             payload=payload,
             token_estimate=summary_tokens,
-            advance_leaf=True,
+            entry_id=cmp_entry_id,
+            advance_leaf=advance_leaf,
         )
         new_proj = self.build_context(conversation_id, leaf_id=entry["entry_id"])
+        updated_conv = self.repo.get_conversation(conversation_id)
         return {
             "compacted": True,
             "conversation_id": conversation_id,
@@ -1191,7 +1263,9 @@ class ContextCompactor:
             "trigger": trigger,
             "mode": details.get("mode", "deterministic"),
             "summary": summary_text,
-            "active_leaf_id": entry["entry_id"],
+            "active_leaf_id": (
+                updated_conv.get("active_leaf_id") if updated_conv else entry["entry_id"]
+            ),
         }
 
     def compact(
@@ -1210,7 +1284,31 @@ class ContextCompactor:
             kind="internal",
             attributes={"conversation_id": conversation_id, "trigger": trigger, "force": force},
         ) as span:
+            conv = self.repo.get_conversation(conversation_id)
             branch = self.repo.get_session_branch(conversation_id, leaf_id=leaf_id)
+            proj = build_session_context(
+                branch,
+                historical_tool_output_max_chars=self.settings.historical_tool_output_max_chars,
+                tool_args_max_chars=self.settings.tool_args_max_chars,
+            )
+            if (
+                not force
+                and trigger == "manual"
+                and proj.estimated_tokens < self.settings.context_compact_trigger_tokens
+            ):
+                span.set_attribute("compact.skipped", True)
+                return {
+                    "compacted": False,
+                    "reason": (
+                        "当前上下文估算 token 低于自动压缩阈值；"
+                        "如需强制压缩请设置 force=true。"
+                    ),
+                    "conversation_id": conversation_id,
+                    "tokens_before": proj.estimated_tokens,
+                    "tokens_after": proj.estimated_tokens,
+                    "active_leaf_id": conv.get("active_leaf_id") if conv else proj.leaf_entry_id,
+                }
+
             plan = plan_compaction(
                 branch,
                 keep_recent_turns=self.settings.context_keep_recent_turns,
@@ -1220,11 +1318,6 @@ class ContextCompactor:
                 force=force,
             )
             if plan is None:
-                proj = build_session_context(
-                    branch,
-                    historical_tool_output_max_chars=self.settings.historical_tool_output_max_chars,
-                    tool_args_max_chars=self.settings.tool_args_max_chars,
-                )
                 span.set_attribute("compact.skipped", True)
                 return {
                     "compacted": False,
@@ -1232,9 +1325,16 @@ class ContextCompactor:
                     "conversation_id": conversation_id,
                     "tokens_before": proj.estimated_tokens,
                     "tokens_after": proj.estimated_tokens,
-                    "active_leaf_id": proj.leaf_entry_id,
+                    "active_leaf_id": conv.get("active_leaf_id") if conv else proj.leaf_entry_id,
                 }
 
+            # Only advance active_leaf_id when compacting the active branch; never hijack
+            # active_leaf_id when compacting an older/sibling branch via explicit `leaf_id`.
+            should_advance_leaf = (
+                leaf_id is None
+                or conv is None
+                or conv.get("active_leaf_id") == plan.parent_leaf_id
+            )
             summary_text, details = self._summarize_sync(
                 plan, custom_instructions=custom_instructions
             )
@@ -1244,6 +1344,7 @@ class ContextCompactor:
                 summary_text=summary_text,
                 details=details,
                 trigger=trigger,
+                advance_leaf=should_advance_leaf,
             )
             span.set_attributes(
                 {
@@ -1272,9 +1373,33 @@ class ContextCompactor:
             kind="internal",
             attributes={"conversation_id": conversation_id, "trigger": trigger, "force": force},
         ) as span:
+            conv = await asyncio.to_thread(self.repo.get_conversation, conversation_id)
             branch = await asyncio.to_thread(
                 self.repo.get_session_branch, conversation_id, leaf_id=leaf_id
             )
+            proj = build_session_context(
+                branch,
+                historical_tool_output_max_chars=self.settings.historical_tool_output_max_chars,
+                tool_args_max_chars=self.settings.tool_args_max_chars,
+            )
+            if (
+                not force
+                and trigger == "manual"
+                and proj.estimated_tokens < self.settings.context_compact_trigger_tokens
+            ):
+                span.set_attribute("compact.skipped", True)
+                return {
+                    "compacted": False,
+                    "reason": (
+                        "当前上下文估算 token 低于自动压缩阈值；"
+                        "如需强制压缩请设置 force=true。"
+                    ),
+                    "conversation_id": conversation_id,
+                    "tokens_before": proj.estimated_tokens,
+                    "tokens_after": proj.estimated_tokens,
+                    "active_leaf_id": conv.get("active_leaf_id") if conv else proj.leaf_entry_id,
+                }
+
             plan = plan_compaction(
                 branch,
                 keep_recent_turns=self.settings.context_keep_recent_turns,
@@ -1284,11 +1409,6 @@ class ContextCompactor:
                 force=force,
             )
             if plan is None:
-                proj = build_session_context(
-                    branch,
-                    historical_tool_output_max_chars=self.settings.historical_tool_output_max_chars,
-                    tool_args_max_chars=self.settings.tool_args_max_chars,
-                )
                 span.set_attribute("compact.skipped", True)
                 return {
                     "compacted": False,
@@ -1296,9 +1416,14 @@ class ContextCompactor:
                     "conversation_id": conversation_id,
                     "tokens_before": proj.estimated_tokens,
                     "tokens_after": proj.estimated_tokens,
-                    "active_leaf_id": proj.leaf_entry_id,
+                    "active_leaf_id": conv.get("active_leaf_id") if conv else proj.leaf_entry_id,
                 }
 
+            should_advance_leaf = (
+                leaf_id is None
+                or conv is None
+                or conv.get("active_leaf_id") == plan.parent_leaf_id
+            )
             summary_text, details = await self._summarize_async(
                 plan, custom_instructions=custom_instructions
             )
@@ -1309,6 +1434,7 @@ class ContextCompactor:
                 summary_text=summary_text,
                 details=details,
                 trigger=trigger,
+                advance_leaf=should_advance_leaf,
             )
             span.set_attributes(
                 {
@@ -1330,12 +1456,13 @@ class ContextCompactor:
         """Guard a live multi-step ReAct loop against mid-turn overflow without breaking tools.
 
         Preserves leading `system` instruction and most recent tool steps; progressively tightens
-        older tool outputs and folds earlier messages into a cumulative summary.
+        older tool outputs, coalesces consecutive user messages, and folds earlier messages into
+        a cumulative summary when over budget.
         """
         budget = max_tokens or self.settings.context_compact_trigger_tokens
-        current = deepcopy(messages)
+        current = coalesce_consecutive_user_messages(sanitize_message_sequence(deepcopy(messages)))
         if sum(estimate_message_tokens(m) for m in current) <= budget:
-            return sanitize_message_sequence(current)
+            return current
 
         # Separate leading system instruction
         system_msgs: list[dict[str, Any]] = []
@@ -1378,7 +1505,9 @@ class ContextCompactor:
                                 max_chars=min(600, self.settings.tool_args_max_chars),
                             )
 
-        combined = [*system_msgs, *sanitize_message_sequence(body)]
+        combined = coalesce_consecutive_user_messages(
+            [*system_msgs, *sanitize_message_sequence(body)]
+        )
         if sum(estimate_message_tokens(m) for m in combined) <= budget:
             return combined
 
@@ -1395,7 +1524,26 @@ class ContextCompactor:
         ]
         units = _group_atomic_steps(pseudo_entries)
         if len(units) <= 2:
-            return combined
+            # Single-step overflow (e.g. one huge latest tool output): tighten latest tool group too
+            tight_limit = max(300, min(1200, budget))
+            for msg in body[latest_group_start:]:
+                if msg.get("role") == "tool":
+                    pruned, _ = compact_tool_output(
+                        str(msg.get("content") or ""),
+                        max_chars=tight_limit,
+                    )
+                    msg["content"] = pruned
+                elif msg.get("role") == "assistant" and isinstance(msg.get("tool_calls"), list):
+                    for tc in msg["tool_calls"]:
+                        fn = tc.get("function") if isinstance(tc, dict) else None
+                        if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
+                            fn["arguments"] = compact_tool_call_arguments(
+                                fn["arguments"],
+                                max_chars=tight_limit,
+                            )
+            return coalesce_consecutive_user_messages(
+                [*system_msgs, *sanitize_message_sequence(body)]
+            )
 
         tail_start = max(1, len(units) - 2)
         older_entries = [e for u in units[:tail_start] for e in u]
@@ -1425,7 +1573,7 @@ class ContextCompactor:
             summary_msg,
             *[body[i] for i in sorted(tail_indices)],
         ]
-        return sanitize_message_sequence(rebuilt)
+        return coalesce_consecutive_user_messages(sanitize_message_sequence(rebuilt))
 
 
 # ----------------------------------------------------------------------
@@ -1469,4 +1617,4 @@ class MessageTrimHook:
         while len(kept) > start_after_sys and kept[start_after_sys].get("role") == "tool":
             kept.pop(start_after_sys)
 
-        return sanitize_message_sequence(kept)
+        return coalesce_consecutive_user_messages(sanitize_message_sequence(kept))

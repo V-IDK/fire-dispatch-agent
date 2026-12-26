@@ -77,3 +77,43 @@ def test_tier3_local_hybrid_kb_fallback() -> None:
     assert r_kb.kb_result is not None
     assert r_kb.kb_result["success"] is True
     assert r_kb.kb_result["intent"] == "DOC_QA"
+
+
+def test_normal_priority_yaml_scenario_is_reachable_after_tier2(tmp_path) -> None:
+    import shutil
+
+    root = detect_project_root()
+    scen_dir = tmp_path / "scenarios"
+    shutil.copytree(root / "configs" / "scenarios", scen_dir)
+    (scen_dir / "custom-normal.yaml").write_text(
+        "\n".join(
+            [
+                "id: custom-normal-drill",
+                "name: 常规演练统计",
+                "enabled: true",
+                "priority: normal",
+                "match:",
+                "  minScore: 40",
+                "  strong:",
+                "    - 季度拉动考核",
+                "  normal:",
+                "    - 达标",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    registry = ScenarioRegistry(scen_dir)
+    skill_loader = SkillSectionLoader(root / "configs" / "skills")
+    matcher = GuideQuestionMatcher(skill_loader, registry)
+    retriever = LocalHybridRetriever(root / "data" / "knowledge")
+    router = CommandRouter(
+        scenario_registry=registry,
+        guide_matcher=matcher,
+        retriever=retriever,
+    )
+
+    decision = router.route("本季度拉动考核是否达标？")
+    assert decision.tier == "yaml_scenario"
+    assert decision.scenario is not None
+    assert decision.scenario.id == "custom-normal-drill"
+    assert decision.scenario.is_high_priority is False

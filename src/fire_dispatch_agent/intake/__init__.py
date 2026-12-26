@@ -2,6 +2,7 @@
 
 from fire_dispatch_agent.intake.audio import (
     WavMetadata,
+    align_speaker_id,
     inspect_wav,
     prepare_wav_16k,
     transcribe_audio_to_task_input,
@@ -26,6 +27,7 @@ __all__ = [
     "ROWS_SCHEMA",
     "SPEAKER_ROLES_SCHEMA",
     "WavMetadata",
+    "align_speaker_id",
     "bind_registered_roles",
     "compile_extract_rows",
     "infer_speaker_roles",

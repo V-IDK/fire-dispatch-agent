@@ -303,46 +303,101 @@ FLAT_SCHEMA = _obj(
 
 
 def build_rows_schema() -> dict[str, Any]:
-    """Construct the strict `extract_rows.1` JSON Schema for structured LLM outputs."""
-    claim = deepcopy(FLAT_SCHEMA["properties"]["claims"]["items"])
-    full = deepcopy(claim)
-    full["properties"]["subject_key"] = deepcopy(IDENTIFIER)
-    full["properties"]["relation"] = deepcopy(TEXT)
+    """Construct the strict `extract_rows.1` JSON Schema using `$defs` to keep prompts compact."""
+    id_ref = {"$ref": "#/$defs/id"}
+    text_ref = {"$ref": "#/$defs/text"}
+    null_id_ref = {"$ref": "#/$defs/null_id"}
+    null_text_ref = {"$ref": "#/$defs/null_text"}
+
+    def _ref_arr(item: dict[str, Any], maximum: int = 100, minimum: int = 0) -> dict[str, Any]:
+        return {
+            "type": "array",
+            "items": item,
+            "minItems": minimum,
+            "maxItems": maximum,
+            "uniqueItems": True,
+        }
+
+    claim_base = _obj(
+        {
+            "key": id_ref,
+            "subject_key": null_id_ref,
+            "relation": null_text_ref,
+            "scope": null_text_ref,
+            "value_proposal": {"$ref": "#/$defs/value_proposal"},
+            "unit": null_text_ref,
+            "normalization_candidates": _ref_arr({"$ref": "#/$defs/alternative"}),
+            "knowledge_rule_refs": {"$ref": "#/$defs/text_list"},
+            "polarity": {"$ref": "#/$defs/polarity"},
+            "epistemic": {"$ref": "#/$defs/epistemic"},
+            "speech_act": {"$ref": "#/$defs/speech_act"},
+            "source_kind": {"$ref": "#/$defs/source_kind"},
+            "source_context": null_text_ref,
+            "time_text": null_text_ref,
+            "context_required": {"type": "boolean"},
+            "evidence_turn_ids": {"$ref": "#/$defs/ev_ids_req"},
+        }
+    )
+
+    full = deepcopy(claim_base)
+    full["properties"]["subject_key"] = id_ref
+    full["properties"]["relation"] = text_ref
+
     factual = deepcopy(full)
-    factual["properties"]["speech_act"] = {"enum": ["statement", "answer"]}
-    replacement = deepcopy(claim)
-    replacement["properties"]["speech_act"] = {"enum": ["statement", "answer"]}
+    factual["properties"]["speech_act"] = {"$ref": "#/$defs/factual_act"}
+
+    replacement = deepcopy(claim_base)
+    replacement["properties"]["speech_act"] = {"$ref": "#/$defs/factual_act"}
     for key in ("subject_key", "relation", "scope"):
         replacement["properties"][key] = {"type": "null"}
-    timed = deepcopy(replacement)
-    timed["properties"]["time_text"] = deepcopy(TEXT)
 
-    base_op = deepcopy(FLAT_SCHEMA["properties"]["operations"]["items"])
-    base_op["properties"].pop("new_claim_key")
-    base_op["required"].remove("new_claim_key")
+    timed = deepcopy(replacement)
+    timed["properties"]["time_text"] = text_ref
 
     def op_variant(
         kind: str, count: int, time_rel: str, cue_required: bool = True
     ) -> dict[str, Any]:
-        op = deepcopy(base_op)
-        props = op["properties"]
-        props["operation_type"] = {"const": kind}
-        props["time_relation"] = {"const": time_rel}
-        props["target_claim_keys"]["minItems"] = count
-        if kind != "LINK_CONFLICT":
-            props["target_claim_keys"]["maxItems"] = count
-        props["evidence_turn_ids"]["minItems"] = 1 if cue_required else 0
+        target_ref = (
+            {"$ref": "#/$defs/tgt_2plus"}
+            if kind == "LINK_CONFLICT"
+            else ({"$ref": "#/$defs/tgt_1"} if count == 1 else {"$ref": "#/$defs/tgt_0"})
+        )
         if kind == "ADD":
-            props["evidence_turn_ids"]["maxItems"] = 0
-        if kind == "NO_OP":
-            props["reason"] = deepcopy(TEXT)
-        return op
+            ev_ref = {"$ref": "#/$defs/ev_ids_empty"}
+        elif cue_required:
+            ev_ref = {"$ref": "#/$defs/ev_ids_req"}
+        else:
+            ev_ref = {"$ref": "#/$defs/ev_ids_opt"}
+        return _obj(
+            {
+                "operation_type": {"const": kind},
+                "target_claim_keys": target_ref,
+                "evidence_turn_ids": ev_ref,
+                "time_relation": {"const": time_rel},
+                "reason": text_ref if kind == "NO_OP" else null_text_ref,
+            }
+        )
 
     alternatives = [
-        _obj({"claim": full, "operation": {"type": "null"}}),
-        _obj({"claim": factual, "operation": op_variant("ADD", 0, "not_applicable", False)}),
-        _obj({"claim": replacement, "operation": op_variant("CORRECT", 1, "same_scope")}),
-        _obj({"claim": timed, "operation": op_variant("UPDATE_EVENT_STATE", 1, "later_state")}),
+        _obj({"claim": {"$ref": "#/$defs/claim_full"}, "operation": {"type": "null"}}),
+        _obj(
+            {
+                "claim": {"$ref": "#/$defs/claim_factual"},
+                "operation": op_variant("ADD", 0, "not_applicable", False),
+            }
+        ),
+        _obj(
+            {
+                "claim": {"$ref": "#/$defs/claim_replacement"},
+                "operation": op_variant("CORRECT", 1, "same_scope"),
+            }
+        ),
+        _obj(
+            {
+                "claim": {"$ref": "#/$defs/claim_timed"},
+                "operation": op_variant("UPDATE_EVENT_STATE", 1, "later_state"),
+            }
+        ),
     ]
     for kind, count, time_rel in (
         ("CONFIRM", 1, "not_applicable"),
@@ -359,10 +414,20 @@ def build_rows_schema() -> dict[str, Any]:
             )
         )
 
-    return _obj(
+    schema = _obj(
         {
             "transport_version": {"const": "extract_rows.1"},
-            "subjects": deepcopy(FLAT_SCHEMA["properties"]["subjects"]),
+            "subjects": _ref_arr(
+                _obj(
+                    {
+                        "key": id_ref,
+                        "subject_type": text_ref,
+                        "label": text_ref,
+                        "parent_key": null_id_ref,
+                        "evidence_turn_ids": {"$ref": "#/$defs/ev_ids_opt"},
+                    }
+                )
+            ),
             "items": {
                 "type": "array",
                 "items": {"anyOf": alternatives},
@@ -370,9 +435,83 @@ def build_rows_schema() -> dict[str, Any]:
                 "maxItems": 100,
                 "uniqueItems": True,
             },
-            "issues": deepcopy(FLAT_SCHEMA["properties"]["issues"]),
+            "issues": _ref_arr(
+                _obj(
+                    {
+                        "code": text_ref,
+                        "description": text_ref,
+                        "refs": _ref_arr(
+                            {
+                                "anyOf": [
+                                    _obj({"claim_key": id_ref}),
+                                    _obj({"subject_key": id_ref}),
+                                ]
+                            }
+                        ),
+                    }
+                )
+            ),
         }
     )
+    schema["$defs"] = {
+        "id": deepcopy(IDENTIFIER),
+        "text": deepcopy(TEXT),
+        "null_id": {"anyOf": [id_ref, {"type": "null"}]},
+        "null_text": {"anyOf": [text_ref, {"type": "null"}]},
+        "text_list": _ref_arr(text_ref),
+        "ev_ids_req": _ref_arr(id_ref, 200, 1),
+        "ev_ids_opt": _ref_arr(id_ref, 200, 0),
+        "ev_ids_empty": _ref_arr(id_ref, 0, 0),
+        "tgt_0": _ref_arr(id_ref, 0, 0),
+        "tgt_1": _ref_arr(id_ref, 1, 1),
+        "tgt_2plus": _ref_arr(id_ref, 100, 2),
+        "polarity": {"enum": ["positive", "negative", "undetermined"]},
+        "epistemic": {"enum": ["asserted", "estimated", "uncertain", "explicit_unknown"]},
+        "speech_act": {"enum": ["statement", "answer", "question", "hypothesis", "instruction"]},
+        "factual_act": {"enum": ["statement", "answer"]},
+        "source_kind": {"enum": ["caller", "dispatcher", "third_party", "system", "unknown"]},
+        "value_proposal": {
+            "anyOf": [
+                {"type": "null"},
+                _obj(
+                    {
+                        "value": deepcopy(NON_NULL_VALUE),
+                        "basis": {
+                            "anyOf": [
+                                _obj(
+                                    {
+                                        "kind": {"const": "literal"},
+                                        "refs": _ref_arr(text_ref, 0),
+                                        "explanation": text_ref,
+                                    }
+                                ),
+                                _obj(
+                                    {
+                                        "kind": {"const": "policy"},
+                                        "refs": _ref_arr(text_ref, 100, 1),
+                                        "explanation": text_ref,
+                                    }
+                                ),
+                            ]
+                        },
+                    }
+                ),
+            ]
+        },
+        "alternative": _obj(
+            {
+                "value": deepcopy(VALUE),
+                "status": {"const": "unresolved_candidate"},
+                "knowledge_rule_refs": {"$ref": "#/$defs/text_list"},
+                "explanation": null_text_ref,
+            }
+        ),
+        "claim_full": full,
+        "claim_factual": factual,
+        "claim_replacement": replacement,
+        "claim_timed": timed,
+    }
+    return schema
 
 
 ROWS_SCHEMA = build_rows_schema()
@@ -404,12 +543,28 @@ EXTRACTION_SYSTEM_PROMPT = (
 )
 
 
-def check_schema(value: Any, schema: dict[str, Any], path: str = "$") -> None:
+def check_schema(
+    value: Any,
+    schema: dict[str, Any],
+    path: str = "$",
+    *,
+    root: dict[str, Any] | None = None,
+) -> None:
     """Strict structural checker matching the original open-proposal compiler."""
+    root_schema = schema if root is None else root
+    if "$ref" in schema:
+        ref = schema["$ref"]
+        if not isinstance(ref, str) or not ref.startswith("#/"):
+            raise ValueError(f"{path}: unsupported $ref")
+        target: Any = root_schema
+        for part in ref[2:].split("/"):
+            target = target[part]
+        check_schema(value, target, path, root=root_schema)
+        return
     if "anyOf" in schema:
         for alt in schema["anyOf"]:
             try:
-                check_schema(value, alt, path)
+                check_schema(value, alt, path, root=root_schema)
                 return
             except ValueError:
                 pass
@@ -438,7 +593,7 @@ def check_schema(value: Any, schema: dict[str, Any], path: str = "$") -> None:
             raise ValueError(f"{path}: unknown keys")
         for key, item in value.items():
             if key in props:
-                check_schema(item, props[key], f"{path}.{key}")
+                check_schema(item, props[key], f"{path}.{key}", root=root_schema)
     if isinstance(value, list):
         if len(value) < schema.get("minItems", 0) or len(value) > schema.get("maxItems", 100000):
             raise ValueError(f"{path}: array size")
@@ -447,7 +602,7 @@ def check_schema(value: Any, schema: dict[str, Any], path: str = "$") -> None:
         ) != len(value):
             raise ValueError(f"{path}: duplicate array value")
         for idx, item in enumerate(value):
-            check_schema(item, schema.get("items", {}), f"{path}[{idx}]")
+            check_schema(item, schema.get("items", {}), f"{path}[{idx}]", root=root_schema)
     if isinstance(value, str):
         if len(value) < schema.get("minLength", 0) or len(value) > schema.get("maxLength", 1000000):
             raise ValueError(f"{path}: string length")

@@ -105,7 +105,7 @@ def build_automatic_initial_fields(
     fields: dict[str, dict[str, Any]] = {
         key: {"status": "not_stated", "value": None, "evidence": []} for key, _ in INITIAL_FIELDS
     }
-    observations: dict[str, list[tuple[Any, str, dict[str, Any], bool]]] = {
+    observations: dict[str, list[tuple[Any, str, list[dict[str, Any]], bool]]] = {
         key: [] for key in fields
     }
 
@@ -120,30 +120,55 @@ def build_automatic_initial_fields(
             "evidence_refs"
         ):
             continue
-        evidence = sources.get(fact["evidence_refs"][0])
-        if evidence is None or evidence.get("location_status") != "located":
+
+        located_evidences = [
+            ev
+            for ref in fact["evidence_refs"]
+            if (ev := sources.get(ref)) is not None and ev.get("location_status") == "located"
+        ]
+        if not located_evidences:
             continue
-        value, quote = fact.get("proposed_value"), evidence["quote"]
+
+        value = fact.get("proposed_value")
+        supporting_ev: dict[str, Any] | None = None
         if key in COUNT_FIELDS:
-            if (
-                pending_candidate
-                or fact.get("polarity") != "positive"
-                or not count_supported(value, quote)
-            ):
+            if pending_candidate or fact.get("polarity") != "positive":
                 continue
-        elif not isinstance(value, str) or not value.strip() or value not in quote:
+            supporting_ev = next(
+                (ev for ev in located_evidences if count_supported(value, ev["quote"])),
+                None,
+            )
+        else:
+            if not isinstance(value, str) or not value.strip():
+                continue
+            supporting_ev = next(
+                (ev for ev in located_evidences if value in ev["quote"]),
+                None,
+            )
+        if supporting_ev is None:
             continue
-        role = evidence["source_kind"]
-        citation = {k: evidence[k] for k in ("turn_id", "start", "end", "quote")}
-        citation["role"] = role
+
+        role = supporting_ev["source_kind"]
+        citations: list[dict[str, Any]] = []
+        for ev in located_evidences:
+            cit = {k: ev[k] for k in ("turn_id", "start", "end", "quote")}
+            cit["role"] = ev["source_kind"]
+            citations.append(cit)
         uncertain = pending_attribution or fact.get("epistemic") in {"estimated", "uncertain"}
-        observations[key].append((value, role, citation, uncertain))
+        observations[key].append((value, role, citations, uncertain))
 
     role_prefix = {"caller": "来电人称", "dispatcher": "接警员称", "third_party": "第三方称"}
     for key, records in observations.items():
         if not records:
             continue
-        ev_list = [row[2] for row in records]
+        ev_list: list[dict[str, Any]] = []
+        seen_cits: set[tuple[str, int, int]] = set()
+        for row in records:
+            for cit in row[2]:
+                sig = (cit["turn_id"], cit["start"], cit["end"])
+                if sig not in seen_cits:
+                    seen_cits.add(sig)
+                    ev_list.append(cit)
         uncertain = any(row[3] for row in records)
         if key in COUNT_FIELDS:
             values = {row[0] for row in records}

@@ -256,40 +256,49 @@ class JsonlSpanExporter:
 
 
 def load_jsonl_spans(path: str | Path) -> list[SpanRecord]:
-    """Load persisted `SpanRecord`s from a JSONL trace file."""
+    """Load persisted `SpanRecord`s from a JSONL trace file, skipping corrupt/partial lines."""
     file_path = Path(path).resolve()
     if not file_path.is_file():
         return []
     records: list[SpanRecord] = []
-    for line in file_path.read_text(encoding="utf-8").splitlines():
+    for line in file_path.read_text(encoding="utf-8", errors="replace").splitlines():
         if not line.strip():
             continue
-        raw = json.loads(line)
-        events = tuple(
-            SpanEvent(
-                name=str(e["name"]),
-                timestamp=str(e["timestamp"]),
-                attributes=dict(e.get("attributes") or {}),
+        try:
+            raw = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(raw, dict):
+            continue
+        try:
+            events = tuple(
+                SpanEvent(
+                    name=str(e["name"]),
+                    timestamp=str(e["timestamp"]),
+                    attributes=dict(e.get("attributes") or {}),
+                )
+                for e in raw.get("events") or []
+                if isinstance(e, dict) and "name" in e and "timestamp" in e
             )
-            for e in raw.get("events") or []
-        )
-        records.append(
-            SpanRecord(
-                trace_id=str(raw["trace_id"]),
-                span_id=str(raw["span_id"]),
-                parent_span_id=raw.get("parent_span_id"),
-                name=str(raw["name"]),
-                kind=raw.get("kind", "internal"),
-                start_time=str(raw["start_time"]),
-                end_time=str(raw["end_time"]),
-                duration_ms=float(raw["duration_ms"]),
-                status=raw.get("status", "ok"),
-                error_type=raw.get("error_type"),
-                error_message=raw.get("error_message"),
-                attributes=dict(raw.get("attributes") or {}),
-                events=events,
+            records.append(
+                SpanRecord(
+                    trace_id=str(raw["trace_id"]),
+                    span_id=str(raw["span_id"]),
+                    parent_span_id=raw.get("parent_span_id"),
+                    name=str(raw["name"]),
+                    kind=raw.get("kind", "internal"),
+                    start_time=str(raw["start_time"]),
+                    end_time=str(raw["end_time"]),
+                    duration_ms=float(raw["duration_ms"]),
+                    status=raw.get("status", "ok"),
+                    error_type=raw.get("error_type"),
+                    error_message=raw.get("error_message"),
+                    attributes=dict(raw.get("attributes") or {}),
+                    events=events,
+                )
             )
-        )
+        except (KeyError, TypeError, ValueError):
+            continue
     return records
 
 
@@ -401,6 +410,20 @@ class OpenTelemetryBridge:
                     otel_span.set_attribute(k, v)
             yield otel_span
 
+    def start_detached_span(self, name: str, attributes: dict[str, Any]) -> Any:
+        """Start an OTel span without attaching ContextVar tokens (safe for async generators)."""
+        if self._otel_tracer is None:
+            return None
+        otel_span = self._otel_tracer.start_span(name)
+        for k, v in attributes.items():
+            if isinstance(v, (str, bool, int, float)):
+                otel_span.set_attribute(k, v)
+        return otel_span
+
+    def end_detached_span(self, otel_span: Any) -> None:
+        if otel_span is not None:
+            otel_span.end()
+
     def finish_span(self, otel_span: Any, record: SpanRecord, exc: BaseException | None) -> None:
         if otel_span is None:
             return
@@ -426,7 +449,7 @@ class SpanHandle:
     def __init__(
         self,
         *,
-        trace_id: str,
+        trace_id: str | None,
         span_id: str,
         parent_span_id: str | None,
         name: str,
@@ -435,7 +458,7 @@ class SpanHandle:
         capture_content: bool = False,
         initial_attributes: dict[str, Any] | None = None,
     ) -> None:
-        self.trace_id = trace_id
+        self.trace_id: str | None = trace_id
         self.span_id = span_id
         self.parent_span_id = parent_span_id
         self.name = name
@@ -500,7 +523,7 @@ class SpanHandle:
 
     def finalize(self, *, start_iso: str, duration_ms: float) -> SpanRecord:
         return SpanRecord(
-            trace_id=self.trace_id,
+            trace_id=self.trace_id or "",
             span_id=self.span_id,
             parent_span_id=self.parent_span_id,
             name=self.name,
@@ -596,7 +619,7 @@ class Tracer:
     ) -> Iterator[SpanHandle]:
         if not self.enabled:
             noop = SpanHandle(
-                trace_id=_CURRENT_TRACE_ID.get() or "",
+                trace_id=_CURRENT_TRACE_ID.get(),
                 span_id="",
                 parent_span_id=None,
                 name=name,
@@ -610,12 +633,11 @@ class Tracer:
             name, kind=kind, attributes=attributes, trace_id=trace_id
         )
         caught_exc: BaseException | None = None
-        bridge_ctx = (
-            self.otel_bridge.start_span(name, handle._attributes)
+        otel_span = (
+            self.otel_bridge.start_detached_span(name, handle._attributes)
             if self.otel_bridge is not None
             else None
         )
-        otel_span = bridge_ctx.__enter__() if bridge_ctx is not None else None
         try:
             yield handle
         except GeneratorExit:
@@ -631,16 +653,8 @@ class Tracer:
             if self.otel_bridge is not None:
                 try:
                     self.otel_bridge.finish_span(otel_span, record, caught_exc)
+                    self.otel_bridge.end_detached_span(otel_span)
                 except Exception:  # pragma: no cover
-                    pass
-            if bridge_ctx is not None:
-                try:
-                    bridge_ctx.__exit__(
-                        type(caught_exc) if caught_exc else None,
-                        caught_exc,
-                        caught_exc.__traceback__ if caught_exc else None,
-                    )
-                except ValueError:
                     pass
             self._safe_reset_tokens(s_tok, t_tok)
             self._emit(record)
@@ -656,7 +670,7 @@ class Tracer:
     ) -> AsyncIterator[SpanHandle]:
         if not self.enabled:
             noop = SpanHandle(
-                trace_id=_CURRENT_TRACE_ID.get() or "",
+                trace_id=_CURRENT_TRACE_ID.get(),
                 span_id="",
                 parent_span_id=None,
                 name=name,
@@ -670,12 +684,11 @@ class Tracer:
             name, kind=kind, attributes=attributes, trace_id=trace_id
         )
         caught_exc: BaseException | None = None
-        bridge_ctx = (
-            self.otel_bridge.start_span(name, handle._attributes)
+        otel_span = (
+            self.otel_bridge.start_detached_span(name, handle._attributes)
             if self.otel_bridge is not None
             else None
         )
-        otel_span = bridge_ctx.__enter__() if bridge_ctx is not None else None
         try:
             yield handle
         except GeneratorExit:
@@ -691,16 +704,8 @@ class Tracer:
             if self.otel_bridge is not None:
                 try:
                     self.otel_bridge.finish_span(otel_span, record, caught_exc)
+                    self.otel_bridge.end_detached_span(otel_span)
                 except Exception:  # pragma: no cover
-                    pass
-            if bridge_ctx is not None:
-                try:
-                    bridge_ctx.__exit__(
-                        type(caught_exc) if caught_exc else None,
-                        caught_exc,
-                        caught_exc.__traceback__ if caught_exc else None,
-                    )
-                except ValueError:
                     pass
             self._safe_reset_tokens(s_tok, t_tok)
             self._emit(record)
@@ -711,13 +716,21 @@ _DEFAULT_TRACER: Tracer | None = None
 
 
 def build_tracer_from_settings(settings: Settings) -> Tracer:
-    """Create a configured `Tracer` instance from `Settings`."""
+    """Create a configured `Tracer` instance from `Settings`, hydrating persisted JSONL spans."""
+    store = InMemoryTraceStore(max_traces=settings.trace_max_traces)
     exporters: list[SpanExporter] = []
-    if settings.resolved_trace_path is not None:
-        exporters.append(JsonlSpanExporter(settings.resolved_trace_path))
+    trace_path = settings.resolved_trace_path
+    if trace_path is not None:
+        if trace_path.is_file():
+            try:
+                for rec in load_jsonl_spans(trace_path):
+                    store.export(rec)
+            except OSError:
+                pass
+        exporters.append(JsonlSpanExporter(trace_path))
     return Tracer(
         enabled=settings.trace_enabled,
-        store=InMemoryTraceStore(max_traces=settings.trace_max_traces),
+        store=store,
         exporters=exporters,
         capture_content=settings.trace_capture_content,
         otel_enabled=settings.trace_otel_enabled,

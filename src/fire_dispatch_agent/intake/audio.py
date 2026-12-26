@@ -68,6 +68,26 @@ def prepare_wav_16k(wav_path: str | Path, output_path: str | Path | None = None)
     )
 
 
+def align_speaker_id(
+    start: float,
+    end: float,
+    speaker_segments: list[tuple[float, float, str]] | None,
+) -> str | None:
+    """Bind a transcript segment `[start, end]` to the diarization cluster with maximum overlap."""
+    if not speaker_segments or end <= start:
+        return None
+    best_speaker: str | None = None
+    best_overlap = 0.0
+    for seg_start, seg_end, speaker_id in speaker_segments:
+        if not speaker_id:
+            continue
+        overlap = min(end, float(seg_end)) - max(start, float(seg_start))
+        if overlap > best_overlap:
+            best_overlap = overlap
+            best_speaker = str(speaker_id)
+    return best_speaker
+
+
 def transcribe_audio_to_task_input(
     wav_path: str | Path,
     *,
@@ -75,8 +95,15 @@ def transcribe_audio_to_task_input(
     call_id: str,
     asr_backend: str = "none",
     whisper_model: str = "small",
+    speaker_segments: list[tuple[float, float, str]] | None = None,
 ) -> dict[str, Any]:
-    """Optional ASR entrypoint (requires `pip install 'fire-dispatch-agent[asr]'`)."""
+    """Optional ASR entrypoint (requires `pip install 'fire-dispatch-agent[asr]'`).
+
+    When external diarization spans `speaker_segments=[(start_s, end_s, speaker_id), ...]`
+    are supplied, each turn is bound to its maximum-overlap acoustic cluster so downstream
+    `infer_speaker_roles` can adjudicate `caller` / `dispatcher` safely. Without diarization,
+    `speaker_id` remains `None` and `role` stays `unknown` to preserve same-cluster safety.
+    """
     meta = prepare_wav_16k(wav_path)
     if asr_backend == "none":
         raise RuntimeError(
@@ -100,16 +127,18 @@ def transcribe_audio_to_task_input(
         text = str(seg.text or "").strip()
         if not text:
             continue
+        start_t = round(float(seg.start), 3)
+        end_t = round(float(seg.end), 3)
         turns.append(
             {
                 "turn_id": f"{call_id}_S{idx:04d}",
                 "turn_index": len(turns) + 1,
                 "source_segment_index": idx,
-                "speaker_id": None,
+                "speaker_id": align_speaker_id(start_t, end_t, speaker_segments),
                 "role": "unknown",
                 "text": text,
-                "start_time": round(float(seg.start), 3),
-                "end_time": round(float(seg.end), 3),
+                "start_time": start_t,
+                "end_time": end_t,
             }
         )
     if not turns:

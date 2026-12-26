@@ -358,3 +358,60 @@ def test_live_agent_prefetches_situation_timeline_and_dispatches_timeline_tool(
     assert resp.situation_timeline["source_counts"]["caller_intake"] == 1
     assert resp.situation_timeline["source_counts"]["field_update"] == 1
     assert resp.situation_timeline["source_counts"]["group_message"] == 3
+
+
+def test_seeded_sandbox_timeline_orders_group_progress_after_field_update(tmp_path: Path) -> None:
+    db_path = seed_sandbox(tmp_path / "seed_order.sqlite3")
+    repo = StorageRepository(db_path)
+    tl = repo.build_incident_timeline("INC_SYN_2026_0001")
+    event_ids = [ev["event_id"] for ev in tl["timeline"]]
+    # GMSG_001 (14:13) -> FU_001 (14:15) -> GMSG_002 (14:17) -> GMSG_003 (14:18)
+    assert event_ids == [
+        "group:GMSG_001",
+        "field:FU_001",
+        "group:GMSG_002",
+        "group:GMSG_003",
+    ]
+    assert tl["latest_overall"]["event_id"] == "group:GMSG_003"
+
+
+def test_brand_new_incident_without_coords_handles_nearby_query_cleanly(tmp_path: Path) -> None:
+    db_path = seed_sandbox(tmp_path / "no_coords.sqlite3")
+    settings = Settings(_env_file=None, mode="offline", sandbox_db=db_path)
+    fixture = _load_fixture("call_fire_residential.json")
+    fixture["case"]["incident_id"] = "INC_NEW_NO_COORDS"
+    fixture["case"]["call_id"] = "CALL_NEW_NO_COORDS"
+    fixture = _rehash_task(fixture)
+    run_intake_pipeline(fixture, close=True, settings=settings, db_path=db_path)
+
+    agent = CommandAgent(settings=settings, db_path=db_path)
+    resp = agent.ask(
+        "这起警情周边500米有哪些消火栓和最近的消防站？",
+        incident_id="INC_NEW_NO_COORDS",
+    )
+    assert "经纬度坐标" in resp.answer
+    assert all(rs["record_count"] == 0 for rs in resp.result_sets)
+
+
+def test_reused_closed_returns_matching_call_in_multi_call_incident(tmp_path: Path) -> None:
+    db_path = seed_sandbox(tmp_path / "reused_multi.sqlite3")
+    settings = Settings(_env_file=None, mode="offline", sandbox_db=db_path)
+
+    call_a = _load_fixture("call_fire_residential.json")
+    call_a["case"]["incident_id"] = "INC_MULTI_REUSE"
+    call_a["case"]["call_id"] = "CALL_A"
+    call_a = _rehash_task(call_a)
+
+    call_b = _load_fixture("call_social_waterlogging.json")
+    call_b["case"]["incident_id"] = "INC_MULTI_REUSE"
+    call_b["case"]["call_id"] = "CALL_B"
+    call_b = _rehash_task(call_b)
+
+    run_intake_pipeline(call_a, close=True, settings=settings, db_path=db_path)
+    run_intake_pipeline(call_b, close=True, settings=settings, db_path=db_path)
+    reused_a = run_intake_pipeline(call_a, close=True, settings=settings, db_path=db_path)
+
+    assert reused_a["reused_closed"] is True
+    assert reused_a["call_id"] == "CALL_A"
+    assert reused_a["view"]["case_ref"]["call_id"] == "CALL_A"
+    assert reused_a["report"]["call_id"] == "CALL_A"

@@ -168,3 +168,91 @@ def test_live_mode_react_loop_executes_tool_calls_and_returns_grounded_answer(
     assert "高新区" in resp.answer
     assert len(resp.result_sets) == 1
     assert resp.result_sets[0]["record_count"] == 6
+
+
+def test_retrieve_knowledge_caches_per_query_not_globally(tmp_path: Path) -> None:
+    db = seed_sandbox(tmp_path / "kb_cache.sqlite3")
+    root = detect_project_root()
+    session = CommandSessionState(session_id="s_kb")
+    toolset = CommandToolset(
+        db_path=db,
+        scenario_registry=ScenarioRegistry(root / "configs" / "scenarios"),
+        retriever=LocalHybridRetriever(root / "data" / "knowledge"),
+        session=session,
+    )
+
+    r_highrise = toolset.retrieve_knowledge("高层建筑火灾处置要点")
+    r_hazmat = toolset.retrieve_knowledge("危险化学品泄漏处置规范")
+    r_highrise_again = toolset.retrieve_knowledge("高层建筑火灾处置要点")
+
+    assert r_highrise is r_highrise_again
+    assert r_highrise is not r_hazmat
+    assert r_highrise["documents"][0]["title"] != r_hazmat["documents"][0]["title"]
+
+
+@pytest.mark.asyncio
+async def test_live_stream_tool_prelude_content_never_contaminates_answer_or_db(
+    tmp_path: Path,
+) -> None:
+    from fire_dispatch_agent.llm import StreamChunk
+    from fire_dispatch_agent.storage import StorageRepository
+
+    class _PreludeStreamLLM:
+        def __init__(self) -> None:
+            self.step = 0
+
+        def stream_complete(self, messages: list[dict[str, Any]], **kwargs: Any):
+            self.step += 1
+            if self.step == 1:
+                yield StreamChunk("content", "让我先查询一下表结构。")
+                yield StreamChunk(
+                    "final",
+                    response=LLMResponse(
+                        content="让我先查询一下表结构。",
+                        tool_calls=[
+                            ToolCallRequest(id="tc_pre_1", name="get_table_schema", arguments={})
+                        ],
+                    ),
+                )
+            else:
+                yield StreamChunk("content", "查询完成：")
+                yield StreamChunk("content", "沙盒表结构已核实。")
+                yield StreamChunk(
+                    "final",
+                    response=LLMResponse(content="查询完成：沙盒表结构已核实。"),
+                )
+
+        async def astream_complete(self, messages: list[dict[str, Any]], **kwargs: Any):
+            for chunk in self.stream_complete(messages, **kwargs):
+                yield chunk
+
+        def embed(self, texts: list[str]) -> list[list[float]] | None:
+            return None
+
+    db = seed_sandbox(tmp_path / "stream_prelude.sqlite3")
+    settings = Settings(_env_file=None, mode="live", sandbox_db=db)
+    repo = StorageRepository(db)
+
+    # Sync streaming check
+    sync_agent = CommandAgent(settings=settings, db_path=db, llm_client=_PreludeStreamLLM())
+    sync_res = sync_agent.ask("请检查表结构", conversation_id="conv_sync_pre")
+    sync_answer_events = [e.data["text"] for e in sync_res.events if e.event_type == "answer"]
+    sync_saved = repo.list_chat_messages("conv_sync_pre")[-1]["content"]
+    assert "".join(sync_answer_events) == "查询完成：沙盒表结构已核实。"
+    assert sync_res.answer == "查询完成：沙盒表结构已核实。"
+    assert sync_saved == "查询完成：沙盒表结构已核实。"
+    assert "让我先查询一下表结构" not in sync_res.answer
+    assert "让我先查询一下表结构" in sync_res.thinking
+
+    # Async streaming check
+    async_agent = CommandAgent(settings=settings, db_path=db, llm_client=_PreludeStreamLLM())
+    async_events = [
+        ev
+        async for ev in async_agent.astream_query(
+            "请检查表结构", conversation_id="conv_async_pre"
+        )
+    ]
+    async_answer_chunks = [e.data["text"] for e in async_events if e.event_type == "answer"]
+    async_saved = repo.list_chat_messages("conv_async_pre")[-1]["content"]
+    assert async_answer_chunks == ["查询完成：", "沙盒表结构已核实。"]
+    assert async_saved == "查询完成：沙盒表结构已核实。"

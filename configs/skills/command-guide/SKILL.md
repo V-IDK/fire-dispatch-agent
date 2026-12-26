@@ -137,7 +137,9 @@ SELECT h.hydrant_code AS 消火栓编号, h.address AS 位置, h.hydrant_type AS
        ) AS 估算距离米
 FROM hydrants h
 JOIN incidents i ON i.incident_id = @incident_id
-WHERE (
+WHERE i.lat IS NOT NULL
+  AND i.lon IS NOT NULL
+  AND (
     ((h.lat - i.lat) * 111000.0) * ((h.lat - i.lat) * 111000.0) +
     ((h.lon - i.lon) * 95000.0) * ((h.lon - i.lon) * 95000.0)
 ) <= 500.0 * 500.0
@@ -160,6 +162,27 @@ SELECT s.station_name AS 消防站名称, s.station_type AS 站点类型, s.dist
        ) AS 估算距离米
 FROM fire_stations s
 JOIN incidents i ON i.incident_id = @incident_id
+WHERE i.lat IS NOT NULL
+  AND i.lon IS NOT NULL
+ORDER BY 估算距离米 ASC
+LIMIT 5;
+```
+
+```sql
+SELECT k.unit_name AS 重点单位名称, k.unit_category AS 单位类别, k.district AS 行政区,
+       k.hazard_level AS 风险等级, k.building_floors AS 建筑层数,
+       k.fire_safety_contact AS 责任人,
+       ROUND(
+           SQRT(
+               ((k.lat - i.lat) * 111000.0) * ((k.lat - i.lat) * 111000.0) +
+               ((k.lon - i.lon) * 95000.0) * ((k.lon - i.lon) * 95000.0)
+           ),
+           0
+       ) AS 估算距离米
+FROM key_units k
+JOIN incidents i ON i.incident_id = @incident_id
+WHERE i.lat IS NOT NULL
+  AND i.lon IS NOT NULL
 ORDER BY 估算距离米 ASC
 LIMIT 5;
 ```
@@ -236,14 +259,44 @@ ORDER BY CASE hazard_level WHEN '高' THEN 1 WHEN '中' THEN 2 ELSE 3 END, last_
 典型问法：本月对比上月哪个区警情增长最多／警情涨幅排名／近期警情趋势分析
 
 ```sql
-SELECT district AS 行政区,
-       SUM(CASE WHEN year = 2026 AND month = 11 THEN incident_count ELSE 0 END) AS 上月起数,
-       SUM(CASE WHEN year = 2026 AND month = 12 THEN incident_count ELSE 0 END) AS 本月起数,
-       SUM(CASE WHEN year = 2026 AND month = 12 THEN incident_count ELSE 0 END) -
-       SUM(CASE WHEN year = 2026 AND month = 11 THEN incident_count ELSE 0 END) AS 净增起数
-FROM fire_stats
-WHERE year = 2026 AND month IN (11, 12)
-GROUP BY district
+WITH recent_months AS (
+    SELECT DISTINCT year * 100 + month AS ym
+    FROM fire_stats
+    ORDER BY ym DESC
+    LIMIT 2
+),
+bounds AS (
+    SELECT MAX(ym) AS cur_ym, MIN(ym) AS prev_ym
+    FROM recent_months
+)
+SELECT f.district AS 行政区,
+       SUM(
+           CASE
+               WHEN b.prev_ym < b.cur_ym AND (f.year * 100 + f.month) = b.prev_ym
+               THEN f.incident_count ELSE 0
+           END
+       ) AS 上月起数,
+       SUM(
+           CASE
+               WHEN (f.year * 100 + f.month) = b.cur_ym
+               THEN f.incident_count ELSE 0
+           END
+       ) AS 本月起数,
+       SUM(
+           CASE
+               WHEN (f.year * 100 + f.month) = b.cur_ym
+               THEN f.incident_count ELSE 0
+           END
+       ) - SUM(
+           CASE
+               WHEN b.prev_ym < b.cur_ym AND (f.year * 100 + f.month) = b.prev_ym
+               THEN f.incident_count ELSE 0
+           END
+       ) AS 净增起数
+FROM fire_stats f
+CROSS JOIN bounds b
+WHERE (f.year * 100 + f.month) IN (b.prev_ym, b.cur_ym)
+GROUP BY f.district
 ORDER BY 净增起数 DESC, 本月起数 DESC;
 ```
 

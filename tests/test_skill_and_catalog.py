@@ -67,3 +67,28 @@ def test_sql_catalog_annotates_multi_statement_blocks_and_binds_safely() -> None
             "SELECT * FROM incidents WHERE incident_id = @incident_id",
             "INC_1' OR '1'='1",
         )
+
+
+def test_skill_nearby_key_units_and_dynamic_mom_growth_sqls(tmp_path) -> None:
+    from fire_dispatch_agent.command.sql_guard import execute_readonly_sql
+    from fire_dispatch_agent.storage import seed_sandbox
+
+    db_path = seed_sandbox(tmp_path / "skill_dynamic.sqlite3")
+    loader = SkillSectionLoader(detect_project_root() / "configs" / "skills")
+    annotated = annotate_guide_sqls(loader.load("command-guide"))
+
+    # 问5-2 queries nearby key_units (not just fire_stations)
+    assert "问5-2" in annotated.sqls
+    ku_sql, ku_params = bind_incident_parameters(annotated.sqls["问5-2"], "INC_SYN_2026_0001")
+    ku_res = execute_readonly_sql(db_path, ku_sql, params=ku_params)
+    assert ku_res.row_count >= 1
+    assert "重点单位名称" in ku_res.columns
+
+    # 问10-1 dynamically derives latest two months without hardcoded year=2026
+    assert "2026" not in annotated.sqls["问10-1"]
+    mom_res = execute_readonly_sql(db_path, annotated.sqls["问10-1"])
+    assert mom_res.row_count >= 1
+    assert mom_res.rows[0]["行政区"] == "经开区"
+    assert mom_res.rows[0]["净增起数"] == 21
+    by_district = {r["行政区"]: r for r in mom_res.rows}
+    assert by_district["高新区"]["净增起数"] == 15

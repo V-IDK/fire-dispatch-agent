@@ -39,6 +39,7 @@ class CommandSessionState:
     upstream_context: dict[str, Any] | None = None
     situation_timeline: dict[str, Any] | None = None
     kb_result: dict[str, Any] | None = None
+    kb_cache: dict[str, dict[str, Any]] = field(default_factory=dict)
     thinking_logs: list[str] = field(default_factory=list)
     active_leaf_id: str | None = None
     compaction_result: dict[str, Any] | None = None
@@ -232,6 +233,8 @@ class CommandToolset:
                         {**cand, "call_id": call_id, "recorded_at": updated_at}
                     )
                 for ev in view.get("evidence", []):
+                    if ev.get("location_status") != "located":
+                        continue
                     verbatim_quotes.append(
                         {
                             "call_id": call_id,
@@ -471,6 +474,7 @@ class CommandToolset:
             response: dict[str, Any] = {
                 "success": True,
                 "result_name": name,
+                **({"sql_id": sql_id.strip()} if sql_id and sql_id.strip() else {}),
                 "record_count": query_result.row_count,
                 "columns": query_result.columns,
                 "truncated": query_result.truncated,
@@ -567,14 +571,18 @@ class CommandToolset:
     def retrieve_knowledge(self, query: str) -> dict[str, Any]:
         with get_tracer().start_span("tool.retrieve_knowledge", kind="tool") as span:
             span.set_content_attribute("kb.query", query)
-            if not query or not query.strip():
+            clean_query = query.strip() if query else ""
+            if not clean_query:
                 span.set_status("error", "query 不能为空")
                 return {"success": False, "error": "query 不能为空"}
-            if self.session.kb_result is not None:
+            cached = self.session.kb_cache.get(clean_query)
+            if cached is not None:
                 span.set_attribute("kb.cache_hit", True)
-                return self.session.kb_result
-            self.session.add_thinking(f"正在检索本地消防知识库：{query[:40]}...")
-            res = self.retriever.retrieve_dual_intent(query.strip())
+                self.session.kb_result = cached
+                return cached
+            self.session.add_thinking(f"正在检索本地消防知识库：{clean_query[:40]}...")
+            res = self.retriever.retrieve_dual_intent(clean_query)
+            self.session.kb_cache[clean_query] = res
             self.session.kb_result = res
             span.set_attributes(
                 {
@@ -598,8 +606,9 @@ class CommandToolset:
             elif isinstance(table_names, list):
                 names = [str(t).strip() for t in table_names if str(t).strip()]
             schema = inspect_readonly_schema(self.db_path, names)
-            span.set_attribute("schema.table_count", len(schema.get("tables", [])))
-            return {"success": True, **schema}
+            table_count = len(schema.get("tables", []))
+            span.set_attribute("schema.table_count", table_count)
+            return {"success": True, "table_count": table_count, **schema}
 
     # ------------------------------------------------------------------
     # Tool 6: Structured Chart Emitter (`bar` / `line` / `pie`)

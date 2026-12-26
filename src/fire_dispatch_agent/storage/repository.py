@@ -112,7 +112,9 @@ def _summarize_upstream_view(
         caller_quotes = [
             str(ev.get("quote") or "").strip()
             for ev in view.get("evidence") or []
-            if ev.get("source_kind") == "caller" and ev.get("quote")
+            if ev.get("source_kind") == "caller"
+            and ev.get("quote")
+            and ev.get("location_status") == "located"
         ]
         if caller_quotes:
             parts.append("报警人原话：" + " / ".join(f"「{q}」" for q in caller_quotes[:2]))
@@ -243,6 +245,33 @@ class StorageRepository:
             )
         return replayed
 
+    def get_batch_state_version(self, call_id: str, batch_id: str) -> int:
+        """Return the 1-based ordinal `state_version` for `(call_id, batch_id)`.
+
+        Idempotent repeats of an existing `(call_id, batch_id)` receive its original ordinal
+        position; new batches receive `existing_count + 1` so multi-segment calls progress
+        cleanly (`1 -> 2 -> 3 ...`) while preserving replay hash equality.
+        """
+        with get_connection(self.db_path) as conn:
+            existing = conn.execute(
+                "SELECT rowid FROM admission_batches WHERE call_id = ? AND batch_id = ?",
+                (call_id, batch_id),
+            ).fetchone()
+            if existing is not None:
+                row = conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt FROM admission_batches
+                    WHERE call_id = ? AND rowid <= ?
+                    """,
+                    (call_id, existing["rowid"]),
+                ).fetchone()
+                return max(1, int(row["cnt"])) if row is not None else 1
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM admission_batches WHERE call_id = ?",
+                (call_id,),
+            ).fetchone()
+            return (int(row["cnt"]) if row is not None else 0) + 1
+
     def replay_state(self, call_id: str, *, batch_id: str | None = None) -> dict[str, Any]:
         """Reconstruct admission state solely from the append-only SQLite event log.
 
@@ -255,7 +284,7 @@ class StorageRepository:
             if batch_id is not None:
                 batch_rows = conn.execute(
                     """
-                    SELECT batch_id, batch_json FROM admission_batches
+                    SELECT rowid, batch_id, batch_json FROM admission_batches
                     WHERE call_id = ? AND batch_id = ?
                     ORDER BY rowid
                     """,
@@ -264,7 +293,7 @@ class StorageRepository:
             else:
                 batch_rows = conn.execute(
                     """
-                    SELECT batch_id, batch_json FROM admission_batches
+                    SELECT rowid, batch_id, batch_json FROM admission_batches
                     WHERE call_id = ?
                     ORDER BY rowid DESC
                     LIMIT 1
@@ -277,6 +306,14 @@ class StorageRepository:
                     code="call_not_found",
                 )
             selected_batch_ids = [row["batch_id"] for row in batch_rows]
+            last_rowid = batch_rows[-1]["rowid"]
+            version_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM admission_batches WHERE call_id = ? AND rowid <= ?",
+                (call_id, last_rowid),
+            ).fetchone()
+            state_version = (
+                max(1, int(version_row["cnt"])) if version_row is not None else len(batch_rows)
+            )
             placeholders = ",".join("?" for _ in selected_batch_ids)
             event_rows = conn.execute(
                 f"""
@@ -349,7 +386,7 @@ class StorageRepository:
         return {
             "schema_version": "admission_state.1",
             "case_ref": case_ref,
-            "state_version": len(batch_rows),
+            "state_version": state_version,
             "subjects": list(subjects.values()),
             "evidence": list(evidence.values()),
             "facts": list(facts.values()),
@@ -390,17 +427,33 @@ class StorageRepository:
             )
             conn.commit()
 
-    def get_incident_views(self, incident_id: str) -> list[dict[str, Any]]:
+    def get_incident_views(
+        self,
+        incident_id: str,
+        *,
+        call_id: str | None = None,
+    ) -> list[dict[str, Any]]:
         with get_connection(self.db_path) as conn:
-            rows = conn.execute(
-                """
-                SELECT incident_id, call_id, state_version, view_json, updated_at
-                FROM incident_views
-                WHERE incident_id = ?
-                ORDER BY updated_at DESC, rowid DESC
-                """,
-                (incident_id,),
-            ).fetchall()
+            if call_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT incident_id, call_id, state_version, view_json, updated_at
+                    FROM incident_views
+                    WHERE incident_id = ? AND call_id = ?
+                    ORDER BY updated_at DESC, rowid DESC
+                    """,
+                    (incident_id, call_id),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT incident_id, call_id, state_version, view_json, updated_at
+                    FROM incident_views
+                    WHERE incident_id = ?
+                    ORDER BY updated_at DESC, rowid DESC
+                    """,
+                    (incident_id,),
+                ).fetchall()
         return [
             {
                 "incident_id": row["incident_id"],
@@ -454,19 +507,37 @@ class StorageRepository:
             )
             conn.commit()
 
-    def get_incident_reports(self, incident_id: str) -> list[dict[str, Any]]:
+    def get_incident_reports(
+        self,
+        incident_id: str,
+        *,
+        call_id: str | None = None,
+    ) -> list[dict[str, Any]]:
         with get_connection(self.db_path) as conn:
-            rows = conn.execute(
-                """
-                SELECT report_id, incident_id, call_id, template_id, category_code,
-                       category_name, district, handoff_status, markdown,
-                       fact_plan_json, review_checks_json, created_at
-                FROM incident_reports
-                WHERE incident_id = ?
-                ORDER BY created_at DESC, rowid DESC
-                """,
-                (incident_id,),
-            ).fetchall()
+            if call_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT report_id, incident_id, call_id, template_id, category_code,
+                           category_name, district, handoff_status, markdown,
+                           fact_plan_json, review_checks_json, created_at
+                    FROM incident_reports
+                    WHERE incident_id = ? AND call_id = ?
+                    ORDER BY created_at DESC, rowid DESC
+                    """,
+                    (incident_id, call_id),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT report_id, incident_id, call_id, template_id, category_code,
+                           category_name, district, handoff_status, markdown,
+                           fact_plan_json, review_checks_json, created_at
+                    FROM incident_reports
+                    WHERE incident_id = ?
+                    ORDER BY created_at DESC, rowid DESC
+                    """,
+                    (incident_id,),
+                ).fetchall()
         return [
             {
                 "report_id": row["report_id"],
@@ -744,7 +815,7 @@ class StorageRepository:
                     "end": ev.get("end"),
                 }
                 for ev in view.get("evidence") or []
-                if ev.get("quote")
+                if ev.get("quote") and ev.get("location_status") == "located"
             ]
             entry: dict[str, Any] = {
                 "event_id": f"call:{call_id}",
@@ -1053,18 +1124,20 @@ class StorageRepository:
         result_sets: list[dict[str, Any]] | None = None,
         charts: list[dict[str, Any]] | None = None,
         incident_id: str | None = None,
+        turn_id: str | None = None,
     ) -> None:
         with get_connection(self.db_path) as conn:
             conn.execute(
                 """
                 INSERT INTO chat_messages (
-                    conversation_id, question, answer, thinking,
+                    conversation_id, turn_id, question, answer, thinking,
                     result_sets_json, charts_json, incident_id, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     conversation_id,
+                    turn_id,
                     question[:2000],
                     answer[:60000],
                     thinking[:200000] if thinking else None,
@@ -1422,11 +1495,18 @@ class StorageRepository:
             "entries": entries,
         }
 
-    def list_chat_messages(self, conversation_id: str) -> list[dict[str, Any]]:
+    def list_chat_messages(
+        self,
+        conversation_id: str,
+        *,
+        leaf_id: str | None = None,
+        active_branch_only: bool = True,
+    ) -> list[dict[str, Any]]:
+        """List conversation Q&A messages, scoped to the active session-tree branch by default."""
         with get_connection(self.db_path) as conn:
             rows = conn.execute(
                 """
-                SELECT question, answer, thinking, result_sets_json,
+                SELECT turn_id, question, answer, thinking, result_sets_json,
                        charts_json, incident_id, created_at
                 FROM chat_messages
                 WHERE conversation_id = ?
@@ -1435,7 +1515,90 @@ class StorageRepository:
                 """,
                 (conversation_id,),
             ).fetchall()
-        messages: list[dict[str, Any]] = []
+
+        if active_branch_only:
+            all_entries = self.list_session_entries(conversation_id)
+            if all_entries or leaf_id is not None:
+                branch = self.get_session_branch(conversation_id, leaf_id=leaf_id)
+                if not branch:
+                    return []
+                by_turn_id: dict[str, sqlite3.Row] = {}
+                by_pair: dict[tuple[str, str], list[sqlite3.Row]] = {}
+                for row in rows:
+                    if row["turn_id"]:
+                        by_turn_id[str(row["turn_id"])] = row
+                    by_pair.setdefault((str(row["question"]), str(row["answer"])), []).append(row)
+
+                # Group user/final-assistant message pairs along the active branch
+                turns: list[tuple[dict[str, Any] | None, dict[str, Any] | None]] = []
+                cur_user: dict[str, Any] | None = None
+                cur_asst: dict[str, Any] | None = None
+                for entry in branch:
+                    if entry.get("entry_type") != "message":
+                        continue
+                    role = entry.get("role")
+                    payload = entry.get("payload") if isinstance(entry.get("payload"), dict) else {}
+                    if role == "user":
+                        if cur_user is not None or cur_asst is not None:
+                            turns.append((cur_user, cur_asst))
+                        cur_user = entry
+                        cur_asst = None
+                    elif role == "assistant" and not payload.get("tool_calls"):
+                        cur_asst = entry
+                if cur_user is not None or cur_asst is not None:
+                    turns.append((cur_user, cur_asst))
+
+                messages: list[dict[str, Any]] = []
+                for u_entry, a_entry in turns:
+                    turn_id = (u_entry or a_entry or {}).get("turn_id")
+                    u_text = str(u_entry["content"]) if u_entry is not None else ""
+                    a_text = str(a_entry["content"]) if a_entry is not None else ""
+                    matched_row = by_turn_id.get(str(turn_id)) if turn_id else None
+                    if matched_row is None and u_entry is not None and a_entry is not None:
+                        pair_rows = by_pair.get((u_text[:2000], a_text[:60000]))
+                        if pair_rows:
+                            matched_row = pair_rows.pop(0)
+                    if u_entry is not None:
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": u_text,
+                                "thinking": None,
+                                "tableDataList": [],
+                                "chartList": [],
+                                "incident_id": u_entry.get("incident_id")
+                                or (matched_row["incident_id"] if matched_row else None),
+                                "entry_id": u_entry["entry_id"],
+                                "turn_id": turn_id,
+                                "createdAt": u_entry["created_at"],
+                            }
+                        )
+                    if a_entry is not None:
+                        messages.append(
+                            {
+                                "role": "assistant",
+                                "content": a_text,
+                                "thinking": matched_row["thinking"] if matched_row else None,
+                                "tableDataList": (
+                                    json.loads(matched_row["result_sets_json"])
+                                    if matched_row and matched_row["result_sets_json"]
+                                    else []
+                                ),
+                                "chartList": (
+                                    json.loads(matched_row["charts_json"])
+                                    if matched_row and matched_row["charts_json"]
+                                    else []
+                                ),
+                                "incident_id": a_entry.get("incident_id")
+                                or (matched_row["incident_id"] if matched_row else None),
+                                "entry_id": a_entry["entry_id"],
+                                "turn_id": turn_id,
+                                "createdAt": a_entry["created_at"],
+                            }
+                        )
+                return messages
+
+        messages = []
         for row in rows:
             ts = row["created_at"]
             messages.append(

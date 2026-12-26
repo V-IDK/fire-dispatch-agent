@@ -140,7 +140,7 @@ flowchart LR
     subgraph DOWN["Downstream: Command Q&A ReAct Agent"]
         Q["Commander Query<br/>(+ optional incident_id)"] --> R["3-Tier Deterministic Router<br/>(YAML -> Bigram -> Hybrid KB)"]
         R --> S["Section-Sliced SKILL Loader<br/>& sqlId Template Catalog"]
-        S --> T["ReAct Agent + Message-Trim Hook"]
+        S --> T["ReAct Agent + Session-Tree Compactor"]
         T --> U["Upstream Fact/Evidence Tool<br/>+ AST-Guarded SQL + Group Chat"]
         F <--> U
         U --> V["Streaming SSE Response<br/>(Thinking + Tables + Charts)"]
@@ -157,8 +157,11 @@ flowchart LR
 | `POST /api/chat/stream` | Async SSE stream emitting `thinking`, `progress`, token-level `answer` deltas, `complete` (with `trace_id`, `result_sets`, `charts`, `group_messages`, `upstream_context`), and `error` |
 | `POST /api/chat` | Synchronous JSON command Q&A endpoint (returns `trace_id`) |
 | `GET /api/conversations` | List persisted command conversations (filterable by `user_id`) |
-| `GET /api/conversations/{id}/messages` | Retrieve message history including structured tables and charts |
-| `DELETE /api/conversations/{id}` | Delete a conversation and its messages (compat: `POST /api/conversations/delete`) |
+| `GET /api/conversations/{id}/messages` | Retrieve active-branch message history (supports optional `?leaf_id=`) including structured tables and charts |
+| `GET /api/conversations/{id}/tree` | Inspect full append-only session tree (roots, leaves, compaction nodes & projected LLM context) |
+| `POST /api/conversations/{id}/compact` | Manually compact conversation branch into a cumulative summary checkpoint (`first_kept_entry_id`) |
+| `POST /api/conversations/{id}/branch` | Switch `active_leaf_id` to rewind or fork conversation branches without losing raw history |
+| `DELETE /api/conversations/{id}` | Delete a conversation, its session tree, and its messages (compat: `POST /api/conversations/delete`) |
 | `GET /api/traces` | List recent in-memory execution traces (filterable by `incident_id` and `limit`) |
 | `GET /api/traces/{trace_id}` | Inspect the full nested parent-child span tree and token/latency summary for a trace |
 
@@ -184,17 +187,18 @@ fire-dispatch-agent/
 │   └── A_v2/                # Shared JSON Schema bundle (`bundle.schema.json`) for intake, admission & reporting
 ├── src/fire_dispatch_agent/
 │   ├── config.py            # Typed .env settings (offline / live, retries, caching & tracing)
+│   ├── json_utils.py        # Canonical JSON, strict parser & Draft 2020-12 StrictValidator
 │   ├── llm/                 # OpenAI gateway (pooling, retries, JSON fallback, SSE stream), ledger & mock
 │   ├── knowledge/           # Pure-Python dual BM25+vector retriever, disk embedding cache & chunking
-│   ├── observability/       # Cross-cutting contextvars span tracer, JSONL export & optional OTel bridge
-│   ├── storage/             # Unified SQLite hub keyed by incident_id (ledger + sandbox + group chat)
-│   ├── intake/              # Audio prep, speaker-role adjudicator, proposal compiler & pipeline
-│   ├── admission/           # Character-level evidence verifier, 7-op DAG engine, 3-column projector
+│   ├── observability/       # Cross-cutting contextvars span tracer, JSONL export/hydration & optional OTel bridge
+│   ├── storage/             # Unified SQLite hub keyed by incident_id (ledger + sandbox + group chat + session tree)
+│   ├── intake/              # Audio prep/ASR alignment, speaker-role adjudicator, proposal compiler & pipeline
+│   ├── admission/           # A_v2 contract gate, char-slice verifier, 23-slot red lines, 7-op DAG engine
 │   ├── reporting/           # Numeric/district verifier & T001/T005 Markdown report renderer
-│   ├── command/             # 3-tier router, SKILL slicer, sqlId catalog, AST SQL guard, ReAct agent
-│   ├── api/                 # FastAPI + async SSE streaming & trace inspection server
+│   ├── command/             # 3-tier router, SKILL slicer, sqlId catalog, AST SQL guard, ReAct agent & compactor
+│   ├── api/                 # FastAPI + async SSE streaming, session-tree & trace inspection server
 │   └── cli.py               # Unified CLI (`fda seed`, `fda replay`, `fda intake`, `fda chat`, `fda serve`)
-└── tests/                   # 97 offline invariant, API/SSE, tracer, CLI, router, SQL-safety & benchmark tests
+└── tests/                   # 153 offline invariant, API/SSE, compaction, tracer, CLI, router, SQL-safety & benchmark tests
 ```
 
 ---

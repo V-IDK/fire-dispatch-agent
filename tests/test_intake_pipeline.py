@@ -189,3 +189,95 @@ def test_observation_target_quarantine_and_wav_prep(tmp_path: Path) -> None:
     meta = prepare_wav_16k(wav_path)
     assert meta.is_standard_16k_mono is True
     assert meta.duration_seconds == 0.1
+
+
+def test_intake_enforces_a_v2_contract_and_increments_multisegment_state_version(
+    tmp_path: Path,
+) -> None:
+    from fire_dispatch_agent.admission.contracts import assert_valid
+
+    # All 4 shipped synthetic fixtures must pass strict A_v2 task_input contract validation
+    for name in (
+        "call_fire_residential.json",
+        "call_social_waterlogging.json",
+        "call_multisegment_part1.json",
+        "call_multisegment_part2.json",
+    ):
+        assert_valid(_load_fixture(name))
+
+    db_path = tmp_path / "contract_and_version.sqlite3"
+    settings = Settings(_env_file=None, mode="offline", sandbox_db=db_path)
+
+    # Malformed task_input (reversed segment timestamps) is rejected by A_v2 contract gate
+    bad_task = _load_fixture("call_multisegment_part1.json")
+    bad_task["turns"][0]["start_time"] = 5.0
+    bad_task["turns"][0]["end_time"] = 2.0
+    with pytest.raises(AdmissionError) as exc_info:
+        run_intake_pipeline(bad_task, close=False, settings=settings, db_path=db_path)
+    assert exc_info.value.code == "invalid_input"
+
+    # Multi-segment call increments state_version: part1 -> 1, part2 -> 2
+    part1 = _load_fixture("call_multisegment_part1.json")
+    part2 = _load_fixture("call_multisegment_part2.json")
+    r1 = run_intake_pipeline(part1, close=False, settings=settings, db_path=db_path, run_id="sv_1")
+    r2 = run_intake_pipeline(part2, close=True, settings=settings, db_path=db_path, run_id="sv_2")
+    assert r1["view"]["state_version"] == 1
+    assert r2["view"]["state_version"] == 2
+
+    repo = StorageRepository(db_path)
+    views = repo.get_incident_views(part2["case"]["incident_id"], call_id=part2["case"]["call_id"])
+    assert views[0]["state_version"] == 2
+    assert repo.replay_state(part2["case"]["call_id"], batch_id="sv_1")["state_version"] == 1
+    assert repo.replay_state(part2["case"]["call_id"], batch_id="sv_2")["state_version"] == 2
+
+
+def test_audio_speaker_alignment_and_cli_wav_error_path(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from fire_dispatch_agent.cli import main
+    from fire_dispatch_agent.intake.audio import align_speaker_id
+
+    segments = [(0.0, 2.5, "SPK_00"), (2.6, 8.0, "SPK_01")]
+    assert align_speaker_id(0.2, 2.0, segments) == "SPK_00"
+    assert align_speaker_id(2.2, 6.0, segments) == "SPK_01"
+    assert align_speaker_id(9.0, 10.0, segments) is None
+    assert align_speaker_id(0.0, 2.0, None) is None
+
+    wav_path = tmp_path / "call_sample.wav"
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x00\x00" * 1600)
+
+    # With default FDA_ASR_BACKEND=none, CLI returns exit code 1 with clear ASR hint
+    rc = main(["intake", str(wav_path), "--db", str(tmp_path / "wav.sqlite3")])
+    assert rc == 1
+    assert "FDA_ASR_BACKEND=none" in capsys.readouterr().err
+
+
+def test_rows_schema_uses_defs_and_keeps_serialized_size_compact() -> None:
+    from fire_dispatch_agent.intake.proposal import ROWS_SCHEMA, check_schema
+    from fire_dispatch_agent.json_utils import StrictValidator
+
+    assert "$defs" in ROWS_SCHEMA
+    serialized = json.dumps(ROWS_SCHEMA, ensure_ascii=False, separators=(",", ":"))
+    assert len(serialized) < 12_500  # shrunk ~38% from 19,145 chars via $defs factoring
+
+    sample = {
+        "transport_version": "extract_rows.1",
+        "subjects": [
+            {
+                "key": "s1",
+                "subject_type": "event",
+                "label": "事件",
+                "parent_key": None,
+                "evidence_turn_ids": ["T1"],
+            }
+        ],
+        "items": [],
+        "issues": [{"code": "NO_EXTRACTABLE_CONTENT", "description": "空", "refs": []}],
+    }
+    StrictValidator(ROWS_SCHEMA).validate(sample)
+    check_schema(sample, ROWS_SCHEMA)

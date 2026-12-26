@@ -45,7 +45,7 @@ match:
 rules:
   - 优先直接使用已固化 sqlId：高发区域使用 fire-region，高发时段使用 fire-hour。
   - 严禁修改火灾口径（category_code = '10000'），统计聚合查询不加截断 LIMIT。
-  - 拿到结果后调用 submitCharts 输出高发区域柱状图与高发时段折线图。
+  - 拿到结果后调用 submit_charts 输出高发区域柱状图与高发时段折线图。
 
 answerGuide:
   - 先给出近三年火灾总起数，再列出排名前 3~5 的高发区域（名称、起数、占比）和排名前 3 的高发时段。
@@ -55,39 +55,59 @@ sqls:
   - id: fire-region
     purpose: 近三年火灾高发区域分布（按行政区聚合起数及全市占比）
     sql: |
+      WITH window_bounds AS (
+          SELECT COALESCE(MAX(year) - 2, 0) AS min_year
+          FROM fire_stats
+          WHERE category_code = '10000'
+      )
       SELECT
-          district AS 区域名称,
-          SUM(incident_count) AS 火灾起数,
+          f.district AS 区域名称,
+          SUM(f.incident_count) AS 火灾起数,
           ROUND(
-              SUM(incident_count) * 100.0 / NULLIF(
-                  (SELECT SUM(incident_count) FROM fire_stats WHERE category_code = '10000' AND year >= 2024),
+              SUM(f.incident_count) * 100.0 / NULLIF(
+                  (
+                      SELECT SUM(f2.incident_count)
+                      FROM fire_stats f2, window_bounds wb2
+                      WHERE f2.category_code = '10000' AND f2.year >= wb2.min_year
+                  ),
                   0
               ),
               2
           ) AS 占比百分比,
-          ROUND(SUM(direct_loss_wanyuan), 2) AS 直接损失万元
-      FROM fire_stats
-      WHERE category_code = '10000'
-        AND year >= 2024
-      GROUP BY district
-      ORDER BY 火灾起数 DESC, district ASC
+          ROUND(SUM(f.direct_loss_wanyuan), 2) AS 直接损失万元
+      FROM fire_stats f
+      CROSS JOIN window_bounds wb
+      WHERE f.category_code = '10000'
+        AND f.year >= wb.min_year
+      GROUP BY f.district
+      ORDER BY 火灾起数 DESC, f.district ASC
 
   - id: fire-hour
     purpose: 近三年火灾高发时段分布（按报警小时聚合起数及占比）
     sql: |
+      WITH window_bounds AS (
+          SELECT COALESCE(MAX(year) - 2, 0) AS min_year
+          FROM fire_stats
+          WHERE category_code = '10000'
+      )
       SELECT
-          printf('%02d:00-%02d:00', hour_of_day, (hour_of_day + 1) % 24) AS 时段,
-          hour_of_day AS 小时,
-          SUM(incident_count) AS 火灾起数,
+          printf('%02d:00-%02d:00', f.hour_of_day, (f.hour_of_day + 1) % 24) AS 时段,
+          f.hour_of_day AS 小时,
+          SUM(f.incident_count) AS 火灾起数,
           ROUND(
-              SUM(incident_count) * 100.0 / NULLIF(
-                  (SELECT SUM(incident_count) FROM fire_stats WHERE category_code = '10000' AND year >= 2024),
+              SUM(f.incident_count) * 100.0 / NULLIF(
+                  (
+                      SELECT SUM(f2.incident_count)
+                      FROM fire_stats f2, window_bounds wb2
+                      WHERE f2.category_code = '10000' AND f2.year >= wb2.min_year
+                  ),
                   0
               ),
               2
           ) AS 占比百分比
-      FROM fire_stats
-      WHERE category_code = '10000'
-        AND year >= 2024
-      GROUP BY hour_of_day
-      ORDER BY 火灾起数 DESC, hour_of_day ASC
+      FROM fire_stats f
+      CROSS JOIN window_bounds wb
+      WHERE f.category_code = '10000'
+        AND f.year >= wb.min_year
+      GROUP BY f.hour_of_day
+      ORDER BY 火灾起数 DESC, f.hour_of_day ASC

@@ -575,6 +575,8 @@ class OpenAICompatibleClient:
         except RuntimeError:
             running_loop = None
 
+        stale_client: httpx.AsyncClient | None = None
+        stale_loop: asyncio.AbstractEventLoop | None = None
         with self._lock:
             if not self._owns_async_http and self._async_http is not None:
                 return self._async_http
@@ -583,6 +585,8 @@ class OpenAICompatibleClient:
                 if prev_loop is not None and (
                     prev_loop is not running_loop or prev_loop.is_closed()
                 ):
+                    stale_client = self._async_http
+                    stale_loop = prev_loop
                     self._async_http = None
                     self._async_http_loop = None
             if self._async_http is None:
@@ -591,7 +595,15 @@ class OpenAICompatibleClient:
                     limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
                 )
                 self._async_http_loop = running_loop
-            return self._async_http
+            active = self._async_http
+
+        if stale_client is not None and stale_loop is not None:
+            if not stale_loop.is_closed() and stale_loop.is_running():
+                try:
+                    stale_loop.call_soon_threadsafe(asyncio.ensure_future, stale_client.aclose())
+                except RuntimeError:
+                    pass
+        return active
 
     def _headers(self, api_key: str) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -1495,6 +1507,7 @@ class OpenAICompatibleClient:
             },
         ) as span:
             attempt = 1
+            retried_without_stream_options = False
             while True:
                 attempt_id = f"ATT_{uuid.uuid4().hex[:12]}"
                 payload = self._build_chat_payload(
@@ -1521,14 +1534,17 @@ class OpenAICompatibleClient:
                         if (
                             resp.status_code in _SCHEMA_FALLBACK_STATUS_CODES
                             and include_usage
+                            and not retried_without_stream_options
                         ):
                             resp.read()
                             include_usage = False
-                            with self._lock:
-                                self._supports_stream_options = False
+                            retried_without_stream_options = True
                             span.add_event("stream_options_fallback")
                             continue
                         resp.raise_for_status()
+                        if retried_without_stream_options:
+                            with self._lock:
+                                self._supports_stream_options = False
 
                         for line in resp.iter_lines():
                             for chunk in assembler.feed_line(line):
@@ -1659,6 +1675,7 @@ class OpenAICompatibleClient:
             },
         ) as span:
             attempt = 1
+            retried_without_stream_options = False
             while True:
                 attempt_id = f"ATT_{uuid.uuid4().hex[:12]}"
                 payload = self._build_chat_payload(
@@ -1685,14 +1702,17 @@ class OpenAICompatibleClient:
                         if (
                             resp.status_code in _SCHEMA_FALLBACK_STATUS_CODES
                             and include_usage
+                            and not retried_without_stream_options
                         ):
                             await resp.aread()
                             include_usage = False
-                            with self._lock:
-                                self._supports_stream_options = False
+                            retried_without_stream_options = True
                             span.add_event("stream_options_fallback")
                             continue
                         resp.raise_for_status()
+                        if retried_without_stream_options:
+                            with self._lock:
+                                self._supports_stream_options = False
 
                         async for line in resp.aiter_lines():
                             for chunk in assembler.feed_line(line):

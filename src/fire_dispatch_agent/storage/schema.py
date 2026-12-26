@@ -248,6 +248,7 @@ CREATE TABLE IF NOT EXISTS conversations (
 CREATE TABLE IF NOT EXISTS chat_messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     conversation_id TEXT NOT NULL,
+    turn_id TEXT,
     question TEXT NOT NULL,
     answer TEXT NOT NULL,
     thinking TEXT,

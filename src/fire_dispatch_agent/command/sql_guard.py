@@ -64,6 +64,25 @@ _ALLOWED_ROOTS: tuple[type[exp.Expression], ...] = tuple(
 )
 
 
+# Domain tables explicitly permitted for command Q&A read-only SQL.
+# Excludes internal/private tables (`conversations`, `chat_messages`, `session_entries`,
+# `pipeline_checkpoints`, `admission_events`, `admission_batches`, `sqlite_*`).
+DEFAULT_ALLOWED_SQL_TABLES: frozenset[str] = frozenset(
+    {
+        "incidents",
+        "dispatched_units",
+        "field_updates",
+        "fire_stations",
+        "hydrants",
+        "key_units",
+        "fire_stats",
+        "group_messages",
+        "incident_views",
+        "incident_reports",
+    }
+)
+
+
 @dataclass(frozen=True)
 class SQLQueryResult:
     sql: str
@@ -74,8 +93,17 @@ class SQLQueryResult:
     referenced_tables: tuple[str, ...]
 
 
-def validate_readonly_sql(sql: str) -> tuple[exp.Expression, tuple[str, ...]]:
+def validate_readonly_sql(
+    sql: str,
+    *,
+    allowed_tables: frozenset[str] | set[str] | None = DEFAULT_ALLOWED_SQL_TABLES,
+) -> tuple[exp.Expression, tuple[str, ...]]:
     """Parse `sql` with `sqlglot` (SQLite dialect) and verify single-statement read-only AST.
+
+    Enforces:
+    - Exactly one read-only `SELECT` / `WITH ... SELECT` / set-op statement
+    - Zero write/DDL/admin/extension nodes anywhere in the AST
+    - Table allowlist (blocking private conversation, session-tree, and internal tables)
 
     Returns `(parsed_ast, referenced_table_names)` or raises `UnsafeSQLError`.
     """
@@ -86,9 +114,13 @@ def validate_readonly_sql(sql: str) -> tuple[exp.Expression, tuple[str, ...]]:
     if not cleaned:
         raise UnsafeSQLError("SQL contains only comments")
 
-    # Strip at most one trailing semicolon before AST parsing; embedded semicolons fail below
+    # Parse and drop pure trailing comment-carrying Semicolon artifacts (e.g. `SELECT 1; -- note`)
     try:
-        parsed_list = [stmt for stmt in sqlglot.parse(cleaned, read="sqlite") if stmt is not None]
+        parsed_list = [
+            stmt
+            for stmt in sqlglot.parse(cleaned, read="sqlite")
+            if stmt is not None and not isinstance(stmt, exp.Semicolon)
+        ]
     except ParseError as exc:
         raise UnsafeSQLError(f"SQL failed AST parsing: {exc}") from exc
 
@@ -103,6 +135,13 @@ def validate_readonly_sql(sql: str) -> tuple[exp.Expression, tuple[str, ...]]:
             f"Only read-only SELECT / WITH queries are permitted (got {type(stmt).__name__})"
         )
 
+    cte_names = {
+        cte.alias_or_name.lower() for cte in stmt.find_all(exp.CTE) if cte.alias_or_name
+    }
+    normalized_allowed = (
+        frozenset(t.lower() for t in allowed_tables) if allowed_tables is not None else None
+    )
+
     tables: list[str] = []
     for node in stmt.walk():
         if isinstance(node, _FORBIDDEN_EXPRESSIONS):
@@ -113,8 +152,13 @@ def validate_readonly_sql(sql: str) -> tuple[exp.Expression, tuple[str, ...]]:
             raise UnsafeSQLError(f"Forbidden SQLite function detected: {node.name}")
         if isinstance(node, exp.Table) and node.name:
             tname = node.name.lower()
-            if tname not in tables:
-                tables.append(tname)
+            if tname not in cte_names:
+                if normalized_allowed is not None and tname not in normalized_allowed:
+                    raise UnsafeSQLError(
+                        f"Access to table '{node.name}' is not permitted by read-only SQL policy"
+                    )
+                if tname not in tables:
+                    tables.append(tname)
 
     return stmt, tuple(tables)
 
@@ -125,9 +169,10 @@ def execute_readonly_sql(
     *,
     params: tuple[Any, ...] = (),
     max_rows: int = 500,
+    allowed_tables: frozenset[str] | set[str] | None = DEFAULT_ALLOWED_SQL_TABLES,
 ) -> SQLQueryResult:
     """Validate SQL via `sqlglot` AST and execute over a read-only SQLite URI connection."""
-    _, referenced_tables = validate_readonly_sql(sql)
+    _, referenced_tables = validate_readonly_sql(sql, allowed_tables=allowed_tables)
 
     with get_readonly_connection(db_path) as conn:
         # Ensure `SQRT` is always available across all SQLite build configurations
@@ -163,14 +208,23 @@ def execute_readonly_sql(
 def inspect_readonly_schema(
     db_path: str | Path,
     table_names: list[str] | None = None,
+    *,
+    allowed_tables: frozenset[str] | set[str] | None = DEFAULT_ALLOWED_SQL_TABLES,
 ) -> dict[str, Any]:
-    """Read-only table catalog or column metadata inspection (internal safe helper)."""
+    """Read-only table catalog or column metadata inspection (restricted to allowed tables)."""
+    normalized_allowed = (
+        frozenset(t.lower() for t in allowed_tables) if allowed_tables is not None else None
+    )
     with get_readonly_connection(db_path) as conn:
         rows = conn.execute(
             "SELECT name FROM sqlite_master "
             "WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
         ).fetchall()
-        all_tables = [r["name"] for r in rows]
+        all_tables = [
+            r["name"]
+            for r in rows
+            if normalized_allowed is None or r["name"].lower() in normalized_allowed
+        ]
         if not table_names:
             return {"tables": all_tables}
         details: dict[str, list[dict[str, Any]]] = {}

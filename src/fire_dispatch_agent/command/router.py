@@ -388,6 +388,17 @@ class CommandRouter:
                 question_label=tier2.question_label,
             )
 
+        # Tier 1b: Normal-priority YAML scenarios (reachable when high/critical & bigram miss)
+        tier1_normal = self.scenario_registry.match(query)
+        if tier1_normal is not None:
+            return RouteDecision(
+                tier="yaml_scenario",
+                scenario=tier1_normal.scenario,
+                score=float(tier1_normal.score),
+                hits=list(tier1_normal.hits),
+                section_key=tier1_normal.section_key,
+            )
+
         # Tier 3: Pure-Python local hybrid KB fallback
         kb_res = self.retriever.retrieve_dual_intent(query)
         return RouteDecision(

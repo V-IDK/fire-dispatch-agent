@@ -11,6 +11,7 @@ from typing import Any
 from fire_dispatch_agent import __version__
 from fire_dispatch_agent.command.agent import CommandAgent
 from fire_dispatch_agent.config import Settings, detect_project_root, get_settings
+from fire_dispatch_agent.intake.audio import transcribe_audio_to_task_input
 from fire_dispatch_agent.intake.pipeline import run_intake_pipeline
 from fire_dispatch_agent.observability import configure_tracer
 from fire_dispatch_agent.storage.sandbox import seed_sandbox
@@ -82,7 +83,23 @@ def _cmd_intake(args: argparse.Namespace) -> int:
         return 1
 
     settings, db_path = _resolve_runtime(db_arg=args.db, mode_arg=args.mode)
-    task_input = json.loads(input_path.read_text(encoding="utf-8"))
+    if input_path.suffix.lower() == ".wav":
+        stem = input_path.stem
+        incident_id = (args.incident_id or f"INC_AUDIO_{stem}").strip()
+        call_id = (args.call_id or f"CALL_AUDIO_{stem}").strip()
+        try:
+            task_input = transcribe_audio_to_task_input(
+                input_path,
+                incident_id=incident_id,
+                call_id=call_id,
+                asr_backend=settings.asr_backend,
+                whisper_model=settings.whisper_model,
+            )
+        except (RuntimeError, ValueError) as exc:
+            print(f"Error: audio intake failed: {exc}", file=sys.stderr)
+            return 1
+    else:
+        task_input = json.loads(input_path.read_text(encoding="utf-8"))
     result = run_intake_pipeline(
         task_input,
         close=args.close,
@@ -398,9 +415,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_intake = sub.add_parser(
         "intake",
-        help="Process a single A_v2 call task_input JSON through admission & reporting.",
+        help="Process an A_v2 task_input JSON (or optional 16kHz WAV with ASR) through admission.",
     )
-    p_intake.add_argument("task_input", help="Path to A_v2 task_input JSON file.")
+    p_intake.add_argument("task_input", help="Path to A_v2 task_input JSON or 16kHz PCM WAV file.")
+    p_intake.add_argument(
+        "--incident-id",
+        default=None,
+        help="Incident ID to bind when ingesting a `.wav` audio file.",
+    )
+    p_intake.add_argument(
+        "--call-id",
+        default=None,
+        help="Call ID to bind when ingesting a `.wav` audio file.",
+    )
     p_intake.add_argument(
         "--close",
         action=argparse.BooleanOptionalAction,
