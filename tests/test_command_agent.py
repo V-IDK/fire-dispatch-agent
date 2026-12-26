@@ -1,4 +1,4 @@
-"""Unit tests for `MessageTrimHook`, chart validation, tools & live ReAct loop."""
+"""Unit tests for message sanitization, chart validation, tools & live ReAct loop."""
 
 from __future__ import annotations
 
@@ -11,8 +11,9 @@ from fire_dispatch_agent.command import (
     CommandAgent,
     CommandSessionState,
     CommandToolset,
-    MessageTrimHook,
     ScenarioRegistry,
+    coalesce_consecutive_user_messages,
+    sanitize_message_sequence,
     validate_charts_payload,
 )
 from fire_dispatch_agent.config import Settings, detect_project_root
@@ -21,35 +22,16 @@ from fire_dispatch_agent.llm import LLMResponse, ToolCallRequest
 from fire_dispatch_agent.storage import seed_sandbox
 
 
-def test_message_trim_hook_limits_turns_dedups_system_and_strips_orphan_tools() -> None:
-    hook = MessageTrimHook(max_turns=2, enabled=True)
-    messages = [
-        {"role": "system", "content": "old instruction 1"},
-        {"role": "user", "content": "turn 1"},
-        {"role": "assistant", "content": "ans 1"},
-        {"role": "system", "content": "old instruction 2"},
-        {"role": "tool", "tool_call_id": "orphan_0", "content": "{}"},
-        {"role": "user", "content": "turn 2"},
-        {"role": "assistant", "content": "ans 2"},
-        {"role": "system", "content": "latest instruction 3"},
-        {"role": "user", "content": "turn 3"},
-        {"role": "assistant", "content": "ans 3"},
-    ]
-    trimmed = hook.trim(messages)
-    systems = [m for m in trimmed if m["role"] == "system"]
-    users = [m for m in trimmed if m["role"] == "user"]
-    assert len(systems) == 1
-    assert systems[0]["content"] == "latest instruction 3"
-    assert [u["content"] for u in users] == ["turn 2", "turn 3"]
-
-    # Leading orphan tool response must be stripped
+def test_sanitize_message_sequence_strips_orphan_tools_and_coalesces_users() -> None:
     orphan_list = [
         {"role": "system", "content": "sys"},
         {"role": "tool", "tool_call_id": "t1", "content": "orphan"},
         {"role": "user", "content": "hello"},
+        {"role": "user", "content": "world"},
     ]
-    cleaned = hook.trim(orphan_list)
+    cleaned = coalesce_consecutive_user_messages(sanitize_message_sequence(orphan_list))
     assert [m["role"] for m in cleaned] == ["system", "user"]
+    assert cleaned[1]["content"] == "hello\n\nworld"
 
 
 def test_chart_payload_validation_accepts_valid_and_rejects_malformed() -> None:

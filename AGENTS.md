@@ -39,7 +39,7 @@ Before planning or editing code in any session, read:
 ### Upstream Intake, Admission & Reporting
 - **Character-level citation verification**: Every evidence item must pass `0 <= start < end <= len(text)`, `turn.text[start:end] == quote`, and `source_kind == turn.role`.
 - **23-slot anti-hallucination rules**: Never coerce `null` to `0` for casualties/trapped counts, never infer confirmed fire solely from smoke, never double-negate polarity, never mix civilian and firefighter counts, and never treat an instruction as a completed action.
-- **Append-only event sourcing**: Never `UPDATE` or `DELETE` historical rows in `admission_events`. Run replay consistency checks after committing batches.
+- **Append-only event sourcing**: Never `UPDATE` or `DELETE` historical rows in `admission_events` (enforced by SQLite `BEFORE UPDATE`/`BEFORE DELETE` triggers).
 - **Report verification**: Preserve Arabic + Chinese numeral verification and district-in-address containment checks.
 
 ### Downstream Command Q&A & SQL Safety

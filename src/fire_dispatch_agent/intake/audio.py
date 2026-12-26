@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import wave
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -60,7 +60,7 @@ def prepare_wav_16k(wav_path: str | Path, output_path: str | Path | None = None)
             dest.parent.mkdir(parents=True, exist_ok=True)
             if dest != meta.path:
                 dest.write_bytes(meta.path.read_bytes())
-                return inspect_wav(dest)
+                return replace(meta, path=dest)
         return meta
     raise ValueError(
         f"Audio {meta.path.name} is {meta.sample_rate}Hz/{meta.channels}ch/"
@@ -97,13 +97,7 @@ def transcribe_audio_to_task_input(
     whisper_model: str = "small",
     speaker_segments: list[tuple[float, float, str]] | None = None,
 ) -> dict[str, Any]:
-    """Optional ASR entrypoint (requires `pip install 'fire-dispatch-agent[asr]'`).
-
-    When external diarization spans `speaker_segments=[(start_s, end_s, speaker_id), ...]`
-    are supplied, each turn is bound to its maximum-overlap acoustic cluster so downstream
-    `infer_speaker_roles` can adjudicate `caller` / `dispatcher` safely. Without diarization,
-    `speaker_id` remains `None` and `role` stays `unknown` to preserve same-cluster safety.
-    """
+    """Optional ASR entrypoint (requires `pip install 'fire-dispatch-agent[asr]'`)."""
     meta = prepare_wav_16k(wav_path)
     if asr_backend == "none":
         raise RuntimeError(
@@ -150,11 +144,11 @@ def transcribe_audio_to_task_input(
         "case": {
             "incident_id": incident_id,
             "call_id": call_id,
-            "text_version": "pending",
-            "content_hash": "0" * 64,
+            "text_version": "",
+            "content_hash": "",
             "cutoff_id": "end",
             "cutoff_turn": len(turns),
         },
         "turns": turns,
     }
-    return recompute_task_content_hash(task)
+    return recompute_task_content_hash(task, in_place=True)

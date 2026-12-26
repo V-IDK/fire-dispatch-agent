@@ -78,10 +78,6 @@ class SkillSectionLoader:
             self._cache[file_path] = cached
         return list(cached.sections)
 
-    def header(self, skill_name: str) -> str:
-        secs = self.sections(skill_name)
-        return secs[0].content if secs else ""
-
     def load(self, skill_name: str, section_keys: list[str] | None = None) -> str:
         """Return common header + all sections whose title contains any key in `section_keys`."""
         secs = self.sections(skill_name)

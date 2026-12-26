@@ -16,7 +16,6 @@ from fire_dispatch_agent.reporting.verifier import (
     REPORT_TEMPLATES,
     SLOT_SOURCES,
     count_supported,
-    validate_initial_fields,
     validate_route,
 )
 
@@ -34,6 +33,5 @@ __all__ = [
     "generate_and_persist_initial_report",
     "render_initial_report",
     "route_initial_report",
-    "validate_initial_fields",
     "validate_route",
 ]

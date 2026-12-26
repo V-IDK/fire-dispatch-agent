@@ -1,4 +1,4 @@
-"""Numeric (Arabic + Chinese), evidence-slice, and district-in-address report verifiers."""
+"""Numeric (Arabic + Chinese) and district-in-address report verifiers."""
 
 from __future__ import annotations
 
@@ -20,9 +20,7 @@ INITIAL_FIELDS: tuple[tuple[str, str], ...] = (
 COUNT_FIELDS = frozenset({"trapped_count", "injured_count"})
 REPORT_RELATION_PREFIX = "initial."
 AUTO_INITIAL_SCHEMA = "auto_initial_fields.1"
-REVIEWED_INITIAL_SCHEMA = "reviewed_initial_fields.1"
 ROUTE_REQUEST = "initial_report_route_request.1"
-ROUTE_RESULT = "initial_report_route_result.1"
 
 SLOT_SOURCES: dict[str, str] = {
     "alarm_time": "alarm_time",
@@ -65,54 +63,9 @@ def count_supported(count: Any, quote: str) -> bool:
         return False
     alternatives = "二|两" if count == 2 else re.escape(numeral)
     return (
-        re.search(
-            rf"(?<![零一二两三四五六七八九十百千])(?:{alternatives})(?:个)?人",
-            quote,
-        )
+        re.search(rf"(?<![零一二两三四五六七八九十百千])(?:{alternatives})(?:个)?人", quote)
         is not None
     )
-
-
-def validate_initial_fields(plan: dict[str, Any], task_input: dict[str, Any]) -> None:
-    """Validate that every field in an initial-report plan has verified quotes and strict types."""
-    if plan.get("schema_version") not in {REVIEWED_INITIAL_SCHEMA, AUTO_INITIAL_SCHEMA}:
-        raise ValueError("Initial fields plan schema_version is unsupported")
-    if plan["case_ref"] != task_input["case"]:
-        raise ValueError("Initial fields case_ref does not match registered task_input")
-    if set(plan["fields"]) != {key for key, _ in INITIAL_FIELDS}:
-        raise ValueError("Initial fields plan must contain exact 9 standard fields")
-
-    turns = {turn["turn_id"]: turn for turn in task_input["turns"]}
-    for key, field in plan["fields"].items():
-        status, value = field["status"], field["value"]
-        if status == "not_stated":
-            if value is not None:
-                raise ValueError(f"{key} with status=not_stated must keep value=None")
-        else:
-            if status not in {"reported", "uncertain"} or not field["evidence"]:
-                raise ValueError(f"{key} with status={status} requires verified evidence")
-            if key in COUNT_FIELDS:
-                valid_value = (type(value) is int and value >= 0) or (
-                    status == "uncertain" and value is None
-                )
-            else:
-                valid_value = isinstance(value, str) and bool(value.strip())
-            if not valid_value:
-                raise ValueError(f"{key} has invalid value type for status={status}")
-        for ev in field["evidence"]:
-            turn = turns.get(ev["turn_id"])
-            if turn is None:
-                raise ValueError(f"{key} cites unknown turn_id={ev['turn_id']}")
-            original = turn["text"]
-            start, end = ev["start"], ev["end"]
-            if (
-                type(start) is not int
-                or type(end) is not int
-                or not (0 <= start < end <= len(original))
-                or original[start:end] != ev["quote"]
-                or turn["role"] != ev["role"]
-            ):
-                raise ValueError(f"{key} evidence quote/coordinates/role do not match source turn")
 
 
 def validate_route(route: dict[str, Any], plan: dict[str, Any]) -> dict[str, Any]:

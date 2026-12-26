@@ -109,7 +109,7 @@ Most open-source emergency/911 AI prototypes stop at *"Whisper transcript → si
 1. **Upstream — Deterministic Evidence-Grounded Intake & Reporting（上游：高严谨接警准入与初报引擎）**
    - **Character-level citation verification**: Every extracted fact must pass `0 <= start < end <= len(text)` and exact slice equality `turn.text[start:end] == quote` with matching speaker role.
    - **7-operation topological admission engine**: Executes `ADD`, `CORRECT`, `CONFIRM`, `RETRACT`, `UPDATE_EVENT_STATE`, `LINK_CONFLICT`, and `NO_OP` in DAG order with cycle detection.
-   - **Append-only SQLite event sourcing**: Enforced by SQLite `BEFORE UPDATE`/`BEFORE DELETE` triggers, replaying the full event log after every commit to verify state integrity and projecting a 3-column reportable view (`current` / `unresolved` / `disputed`).
+   - **Append-only SQLite event sourcing**: Enforced by SQLite `BEFORE UPDATE`/`BEFORE DELETE` triggers, recording incremental admission event deltas and projecting a 3-column reportable view (`current` / `unresolved` / `disputed`).
    - **23 emergency domain slots with anti-hallucination red lines**: Explicit polarity preservation, `null != 0` casualty guards, numeric (Arabic + Chinese) & district-in-address cross-checks, and structured `T001` / `T005` report rendering with *Items Requiring Verification (重点待核)*.
 
 2. **Downstream — Multi-Source Command Q&A ReAct Agent（中下游：指挥研判与多源取数智能体）**
@@ -184,7 +184,7 @@ fire-dispatch-agent/
 │   ├── ARCHITECTURE.md      # Unified 4-layer / 9-module architecture & guardrails
 │   └── roadmap.md           # Phased implementation checklist & live progress tracker
 ├── schemas/
-│   └── A_v2/                # Shared JSON Schema bundle (`bundle.schema.json`) for intake, admission & reporting
+│   └── A_v2/                # Entry contract JSON Schema (`bundle.schema.json`) for `task_input` validation
 ├── src/fire_dispatch_agent/
 │   ├── config.py            # Typed .env settings (offline / live, retries, caching & tracing)
 │   ├── json_utils.py        # Canonical JSON, strict parser & Draft 2020-12 StrictValidator
@@ -198,7 +198,7 @@ fire-dispatch-agent/
 │   ├── command/             # 3-tier router, SKILL slicer, sqlId catalog, AST SQL guard, ReAct agent & compactor
 │   ├── api/                 # FastAPI + async SSE streaming, session-tree & trace inspection server
 │   └── cli.py               # Unified CLI (`fda seed`, `fda replay`, `fda intake`, `fda chat`, `fda serve`)
-└── tests/                   # 153 offline invariant, API/SSE, compaction, tracer, CLI, router, SQL-safety & benchmark tests
+└── tests/                   # 151 offline invariant, API/SSE, compaction, tracer, CLI, router, SQL-safety & benchmark tests
 ```
 
 ---

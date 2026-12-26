@@ -12,7 +12,6 @@ import pytest
 from fire_dispatch_agent.admission.contracts import canonical_hash
 from fire_dispatch_agent.admission.engine import admit_proposal, topological_order
 from fire_dispatch_agent.admission.errors import AdmissionError, StateConflictError
-from fire_dispatch_agent.admission.evidence import use_turn_ids
 from fire_dispatch_agent.storage.repository import StorageRepository
 
 
@@ -373,18 +372,14 @@ def _all_seven_ops_proposal(task_input: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def test_all_seven_ops_commit_replay_and_three_column_view(tmp_path: Path) -> None:
+def test_all_seven_ops_commit_and_three_column_view(tmp_path: Path) -> None:
     task = _base_task_input()
     proposal = _all_seven_ops_proposal(task)
     db_path = tmp_path / "ledger.sqlite3"
 
-    # Also test extraction_proposal.2 round-trip via use_turn_ids -> materialize_for_admission
-    compact = use_turn_ids(proposal, task)
-    assert compact["schema_version"] == "extraction_proposal.2"
-
     result = admit_proposal(
         task_input=task,
-        proposal=compact,
+        proposal=proposal,
         knowledge=_empty_knowledge(),
         db_path=db_path,
         batch_id="batch-001",
@@ -412,7 +407,7 @@ def test_all_seven_ops_commit_replay_and_three_column_view(tmp_path: Path) -> No
     # Idempotent repeat with same batch_id and same content succeeds
     repeat = admit_proposal(
         task_input=task,
-        proposal=compact,
+        proposal=proposal,
         knowledge=_empty_knowledge(),
         db_path=db_path,
         batch_id="batch-001",

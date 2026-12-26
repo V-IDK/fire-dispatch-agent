@@ -3,36 +3,23 @@
 from __future__ import annotations
 
 import json
-import threading
 from collections import deque
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from fire_dispatch_agent.config import lock_for_path
 from fire_dispatch_agent.json_utils import json_dumps_canonical
 
-_PATH_LOCKS_GUARD = threading.Lock()
-_PATH_LOCKS: dict[str, threading.RLock] = {}
+USAGE_KEYS = ("input_tokens", "output_tokens", "reasoning_tokens", "total_tokens")
 
 
-def _lock_for_path(path: Path | None) -> threading.RLock:
-    if path is None:
-        return threading.RLock()
-    key = str(path)
-    with _PATH_LOCKS_GUARD:
-        lock = _PATH_LOCKS.get(key)
-        if lock is None:
-            lock = threading.RLock()
-            _PATH_LOCKS[key] = lock
-        return lock
+def empty_usage() -> dict[str, int]:
+    return dict.fromkeys(USAGE_KEYS, 0)
 
 
 class CallLedger:
-    """Thread-safe bounded JSONL attempt ledger recording every LLM invocation.
-
-    Keeps only the most recent `max_memory_records` entries in RAM while preserving
-    exact cumulative counters across the entire ledger file and tolerating corrupt lines.
-    """
+    """Thread-safe bounded JSONL attempt ledger recording every LLM invocation."""
 
     def __init__(
         self,
@@ -42,15 +29,12 @@ class CallLedger:
     ) -> None:
         self.ledger_path = Path(ledger_path).resolve() if ledger_path is not None else None
         self.max_memory_records = max(1, max_memory_records)
-        self._lock = _lock_for_path(self.ledger_path)
+        self._lock = lock_for_path(self.ledger_path)
         self._records: deque[dict[str, Any]] = deque(maxlen=self.max_memory_records)
         self._attempt_count = 0
         self._success_count = 0
         self._failure_count = 0
-        self._input_tokens = 0
-        self._output_tokens = 0
-        self._reasoning_tokens = 0
-        self._total_tokens = 0
+        self._tokens = empty_usage()
         self._corrupt_lines = 0
 
         if self.ledger_path is not None:
@@ -64,13 +48,11 @@ class CallLedger:
                                 continue
                             try:
                                 entry = json.loads(stripped)
-                            except ValueError:
+                                if not isinstance(entry, dict):
+                                    raise ValueError("non-dict ledger line")
+                                self._ingest(entry)
+                            except (ValueError, TypeError):
                                 self._corrupt_lines += 1
-                                continue
-                            if not isinstance(entry, dict):
-                                self._corrupt_lines += 1
-                                continue
-                            self._ingest(entry)
 
     def _ingest(self, entry: dict[str, Any]) -> None:
         self._records.append(entry)
@@ -81,10 +63,8 @@ class CallLedger:
             self._failure_count += 1
         usage = entry.get("usage")
         if isinstance(usage, dict):
-            self._input_tokens += int(usage.get("input_tokens") or 0)
-            self._output_tokens += int(usage.get("output_tokens") or 0)
-            self._reasoning_tokens += int(usage.get("reasoning_tokens") or 0)
-            self._total_tokens += int(usage.get("total_tokens") or 0)
+            for key in USAGE_KEYS:
+                self._tokens[key] += int(usage.get(key) or 0)
 
     def append(
         self,
@@ -109,13 +89,7 @@ class CallLedger:
             "status": status,
             "latency_ms": round(latency_ms, 2),
             "schema_valid": schema_valid,
-            "usage": usage
-            or {
-                "input_tokens": 0,
-                "output_tokens": 0,
-                "reasoning_tokens": 0,
-                "total_tokens": 0,
-            },
+            "usage": usage or empty_usage(),
             "error_type": error_type,
             "metadata": metadata or {},
             "recorded_at": datetime.now(UTC).isoformat(),
@@ -137,9 +111,6 @@ class CallLedger:
                 "attempt_count": self._attempt_count,
                 "success_count": self._success_count,
                 "failure_count": self._failure_count,
-                "input_tokens": self._input_tokens,
-                "output_tokens": self._output_tokens,
-                "reasoning_tokens": self._reasoning_tokens,
-                "total_tokens": self._total_tokens,
+                **self._tokens,
                 "corrupt_lines_skipped": self._corrupt_lines,
             }

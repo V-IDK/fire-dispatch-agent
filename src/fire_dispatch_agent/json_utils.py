@@ -40,38 +40,34 @@ def canonical_hash(value: Any) -> str:
     return hashlib.sha256(json_dumps_canonical(value).encode("utf-8")).hexdigest()
 
 
-def strict_json_loads(text: str) -> Any:
-    """Parse JSON strictly: reject duplicate keys, NaN/Infinity, and non-finite floats."""
+def _reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, item in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON key: {key}")
+        result[key] = item
+    return result
 
-    def _reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        result: dict[str, Any] = {}
-        for key, item in pairs:
-            if key in result:
-                raise ValueError(f"Duplicate JSON key: {key}")
-            result[key] = item
-        return result
 
-    def _reject_constant(token: str) -> Any:
+def _reject_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON number: {token}")
+
+
+def _parse_finite_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
         raise ValueError(f"Non-finite JSON number: {token}")
+    return val
 
-    parsed = json.loads(
+
+def strict_json_loads(text: str) -> Any:
+    """Parse JSON strictly: reject duplicate keys, NaN/Infinity, and overflowing floats."""
+    return json.loads(
         text,
         object_pairs_hook=_reject_duplicates,
         parse_constant=_reject_constant,
+        parse_float=_parse_finite_float,
     )
-
-    def _check_finite(obj: Any) -> None:
-        if isinstance(obj, float) and not math.isfinite(obj):
-            raise ValueError("Non-finite JSON number")
-        if isinstance(obj, dict):
-            for nested in obj.values():
-                _check_finite(nested)
-        elif isinstance(obj, list):
-            for nested in obj:
-                _check_finite(nested)
-
-    _check_finite(parsed)
-    return parsed
 
 
 __all__ = [

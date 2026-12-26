@@ -1,4 +1,4 @@
-"""Unit tests for A_v2 contract schema & provenance validation (`admission/contracts.py`)."""
+"""Unit tests for A_v2 `task_input` contract schema & boundary validation."""
 
 from __future__ import annotations
 
@@ -8,30 +8,26 @@ from typing import Any
 import pytest
 
 from fire_dispatch_agent.admission.contracts import (
+    DEFAULT_ROOT,
     ContractValidationError,
     assert_valid,
-    canonical_hash,
     strict_json_loads,
     validate_document,
 )
-
-
-def _synthetic_case() -> dict[str, Any]:
-    return {
-        "incident_id": "INC_SYN_01",
-        "call_id": "CALL_SYN_01",
-        "text_version": "text_v1_synthetic",
-        "content_hash": "a" * 64,
-        "cutoff_id": "end",
-        "cutoff_turn": 3,
-    }
 
 
 def _synthetic_task_input() -> dict[str, Any]:
     return {
         "schema_version": "A_v2_candidate.1",
         "object_type": "task_input",
-        "case": _synthetic_case(),
+        "case": {
+            "incident_id": "INC_SYN_01",
+            "call_id": "CALL_SYN_01",
+            "text_version": "text_v1_synthetic",
+            "content_hash": "a" * 64,
+            "cutoff_id": "end",
+            "cutoff_turn": 3,
+        },
         "turn_unit_kind": "segment",
         "turns": [
             {
@@ -78,56 +74,32 @@ def _synthetic_task_input() -> dict[str, Any]:
     }
 
 
-def _synthetic_evidence() -> dict[str, Any]:
-    return {
-        "schema_version": "A_v2_candidate.1",
-        "object_type": "evidence",
-        "case": _synthetic_case(),
-        "evidence_id": "EVI_2",
-        "turn_id": "T2",
-        "turn_index": 2,
-        "start": 0,
-        "end": 14,
-        "quote": "青松小区，好像有人困在4楼。",
-        "source_kind": "caller",
-        "observed_turn": 2,
-        "coordinate_system": "unicode_codepoint",
-    }
+def test_valid_task_input_passes_contract_validation() -> None:
+    assert_valid(_synthetic_task_input())
 
 
-def test_valid_task_input_and_evidence_pass_contract_validation() -> None:
-    task = _synthetic_task_input()
-    assert_valid(task)
+def test_task_input_rejects_bad_order_duplicate_ids_and_reversed_times() -> None:
+    base = _synthetic_task_input()
 
-    evidence = _synthetic_evidence()
-    assert_valid(evidence, context={"task_input": task})
+    dup = deepcopy(base)
+    dup["turns"][1]["turn_id"] = "T1"
+    assert any(e["code"] == "duplicate_id" for e in validate_document(dup))
 
+    bad_time = deepcopy(base)
+    bad_time["turns"][0]["start_time"] = 5.0
+    bad_time["turns"][0]["end_time"] = 2.0
+    assert any(e["code"] == "segment_time" for e in validate_document(bad_time))
 
-def test_evidence_bad_slice_and_role_mismatch_rejected() -> None:
-    task = _synthetic_task_input()
-    bad_slice = _synthetic_evidence()
-    bad_slice["quote"] = "青松小区，好像有人困在5楼。"
-    errors = validate_document(bad_slice, context={"task_input": task})
-    assert any(e["code"] == "quote_mismatch" for e in errors)
+    bad_cutoff = deepcopy(base)
+    bad_cutoff["case"]["cutoff_turn"] = 9
+    assert any(e["code"] == "cutoff_boundary" for e in validate_document(bad_cutoff))
 
-    bad_role = _synthetic_evidence()
-    bad_role["source_kind"] = "dispatcher"
-    errors = validate_document(bad_role, context={"task_input": task})
-    assert any(e["code"] == "evidence_source_kind" for e in errors)
-
-
-def test_gold_namespace_blocked_outside_annotation() -> None:
-    task = _synthetic_task_input()
-    ev = _synthetic_evidence()
-    ev["evidence_id"] = "GOLD_EVI_1"
-    with pytest.raises(ContractValidationError) as exc_info:
-        assert_valid(ev, context={"task_input": task})
-    assert any(e["code"] == "gold_access" for e in exc_info.value.errors)
+    with pytest.raises(ContractValidationError):
+        assert_valid({"object_type": "unknown"})
 
 
 def test_strict_types_reject_bool_as_integer_and_duplicate_json_keys() -> None:
-    task = _synthetic_task_input()
-    bad_task = deepcopy(task)
+    bad_task = _synthetic_task_input()
     bad_task["case"]["cutoff_turn"] = True
     errors = validate_document(bad_task)
     assert any(e["code"] == "schema_type" for e in errors)
@@ -139,87 +111,10 @@ def test_strict_types_reject_bool_as_integer_and_duplicate_json_keys() -> None:
         strict_json_loads('{"x": NaN}')
 
 
-def test_state_hash_tampering_detected() -> None:
-    task = _synthetic_task_input()
-    ev = _synthetic_evidence()
-    subject = {
-        "schema_version": "A_v2_candidate.1",
-        "object_type": "subject",
-        "case": _synthetic_case(),
-        "subject_id": "SUBJ_1",
-        "subject_type": "incident_building",
-        "label": "青松小区",
-        "parent_subject_ref": None,
-        "evidence_refs": ["EVI_2"],
-    }
-    fact = {
-        "schema_version": "A_v2_candidate.1",
-        "object_type": "fact",
-        "case": _synthetic_case(),
-        "fact_id": "FACT_1",
-        "subject_ref": "SUBJ_1",
-        "slot": "incident_address",
-        "scope": "scene",
-        "raw_value": "青松小区",
-        "normalized_value": "青松小区",
-        "normalization_refs": [],
-        "polarity": "positive",
-        "epistemic": "asserted",
-        "speech_act": "statement",
-        "source_kind": "caller",
-        "observed_turn": 2,
-        "valid_time_status": "unspecified",
-        "valid_time_text": None,
-        "evidence_refs": ["EVI_2"],
-        "context_required": False,
-        "lifecycle": "active",
-        "origin_candidate_ref": None,
-    }
-    op = {
-        "schema_version": "A_v2_candidate.1",
-        "object_type": "operation",
-        "case": _synthetic_case(),
-        "operation_id": "OP_1",
-        "operation_type": "ADD",
-        "observed_turn": 2,
-        "target_fact_ids": [],
-        "new_fact_id": "FACT_1",
-        "evidence_refs": ["EVI_2"],
-        "depends_on": [],
-        "time_relation": "not_applicable",
-        "status": "accepted",
-        "reason": None,
-    }
-    state_body = {
-        "schema_version": "A_v2_candidate.1",
-        "object_type": "state",
-        "case": _synthetic_case(),
-        "state_id": "STATE_1",
-        "state_version": 1,
-        "observed_turn": 3,
-        "subjects": [subject],
-        "evidence": [ev],
-        "facts": [fact],
-        "operations": [op],
-        "active_fact_refs": ["FACT_1"],
-        "relations": [],
-        "slot_coverage": [],
-        "previous_state_ref": None,
-    }
-    state = {**state_body, "state_hash": canonical_hash(state_body)}
-    assert_valid(state, context={"task_input": task})
+def test_task_input_schema_compiles_from_bundle() -> None:
+    from fire_dispatch_agent.admission.contracts import _compiled_task_schema
 
-    tampered = deepcopy(state)
-    tampered["state_hash"] = "0" * 64
-    errors = validate_document(tampered, context={"task_input": task})
-    assert any(e["code"] == "state_hash" for e in errors)
-
-
-def test_all_contract_kinds_compile_from_shared_bundle() -> None:
-    from fire_dispatch_agent.admission.contracts import DEFAULT_ROOT, KINDS, _compiled_schema
-
-    bundle_raw = (DEFAULT_ROOT / "schemas" / "A_v2" / "bundle.schema.json").read_bytes()
-    for kind in sorted(KINDS):
-        validator = _compiled_schema(bundle_raw, kind)
-        assert validator.schema["$ref"] == f"#/$defs/{kind}"
-
+    bundle_path = DEFAULT_ROOT / "schemas" / "A_v2" / "bundle.schema.json"
+    stat = bundle_path.stat()
+    validator = _compiled_task_schema(str(bundle_path), stat.st_mtime_ns, stat.st_size)
+    assert validator.schema["$ref"] == "#/$defs/task_input"

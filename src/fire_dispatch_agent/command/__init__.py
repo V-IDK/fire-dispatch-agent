@@ -4,13 +4,11 @@ from fire_dispatch_agent.command.agent import (
     AgentEvent,
     CommandAgent,
     CommandResponse,
-    should_prefetch_group_messages,
     should_prefetch_situation_context,
 )
 from fire_dispatch_agent.command.memory import (
     CompactionPlan,
     ContextCompactor,
-    MessageTrimHook,
     ProjectedContext,
     build_deterministic_compaction_summary,
     build_session_context,
@@ -29,21 +27,9 @@ from fire_dispatch_agent.command.router import (
     ScenarioDefinition,
     ScenarioMatch,
     ScenarioRegistry,
-    bigram_dice_similarity,
-    normalize_query,
 )
-from fire_dispatch_agent.command.skill_loader import (
-    SkillSection,
-    SkillSectionLoader,
-    split_markdown_sections,
-)
-from fire_dispatch_agent.command.sql_catalog import (
-    AnnotatedGuide,
-    annotate_guide_sqls,
-    bind_incident_parameters,
-    statement_spans,
-    strip_leading_comments,
-)
+from fire_dispatch_agent.command.skill_loader import SkillSection, SkillSectionLoader
+from fire_dispatch_agent.command.sql_catalog import annotate_guide_sqls, bind_incident_parameters
 from fire_dispatch_agent.command.sql_guard import (
     DEFAULT_ALLOWED_SQL_TABLES,
     SQLQueryResult,
@@ -55,13 +41,11 @@ from fire_dispatch_agent.command.sql_guard import (
 from fire_dispatch_agent.command.tools import (
     CommandSessionState,
     CommandToolset,
-    render_rows_as_markdown,
     validate_charts_payload,
 )
 
 __all__ = [
     "AgentEvent",
-    "AnnotatedGuide",
     "CommandAgent",
     "CommandResponse",
     "CommandRouter",
@@ -71,7 +55,6 @@ __all__ = [
     "ContextCompactor",
     "DEFAULT_ALLOWED_SQL_TABLES",
     "GuideQuestionMatcher",
-    "MessageTrimHook",
     "ProjectedContext",
     "RouteDecision",
     "SQLQueryResult",
@@ -82,7 +65,6 @@ __all__ = [
     "SkillSectionLoader",
     "UnsafeSQLError",
     "annotate_guide_sqls",
-    "bigram_dice_similarity",
     "bind_incident_parameters",
     "build_deterministic_compaction_summary",
     "build_session_context",
@@ -93,15 +75,9 @@ __all__ = [
     "estimate_tokens",
     "execute_readonly_sql",
     "inspect_readonly_schema",
-    "normalize_query",
     "plan_compaction",
-    "render_rows_as_markdown",
     "sanitize_message_sequence",
-    "should_prefetch_group_messages",
     "should_prefetch_situation_context",
-    "split_markdown_sections",
-    "statement_spans",
-    "strip_leading_comments",
     "validate_charts_payload",
     "validate_readonly_sql",
 ]

@@ -8,7 +8,7 @@
 
 | Field | Value |
 |---|---|
-| **Active Phase** | Completed v0.1 Baseline + Post-v0.1 Hardening (Phases 0–4 + Timeline/Compaction/Audit Fixes Verified) |
+| **Active Phase** | Completed v0.1 Baseline + Post-v0.1 Hardening & Simplification (Phases 0–4 + Timeline/Compaction/Audit/Cleanup Verified) |
 | **Completed Phases** | Phase 0, Phase 1, Phase 2, Phase 3, Phase 4 |
 | **Next Recommended Task** | Future Backlog — Optional speaker diarization plugin (`sherpa-onnx`) or frontend web UI consuming `/api/chat/stream` |
 | **Last Updated** | 2026-12-26 |
@@ -35,7 +35,7 @@
 - [x] `P1.4` Implement `storage/` SQLite connection helper and append-only admission schema (`admission_events`, `admission_batches`, `incident_views`, `incident_reports`)
 - [x] `P1.5` Implement `admission/evidence.py` (identity hash check + strict character-level slice verification `turn.text[start:end] == quote` & `source_kind == turn.role`)
 - [x] `P1.6` Implement `admission/engine.py` (7-op topological DAG with cycle detection: `ADD`, `CORRECT`, `CONFIRM`, `RETRACT`, `UPDATE_EVENT_STATE`, `LINK_CONFLICT`, `NO_OP`)
-- [x] `P1.7` Implement post-commit event-log replay consistency verification and 3-column reportable view projector (`current` / `unresolved` / `disputed`)
+- [x] `P1.7` Implement 3-column reportable view projector (`current` / `unresolved` / `disputed`) *(post-commit replay hash self-check later retired during post-v0.1 simplification; append-only SQLite triggers preserved)*
 - [x] `P1.8` Add comprehensive offline unit tests covering valid admission, bad slices, cross-role citations, cyclic DAGs, replay integrity, and 23-slot red lines
 
 **Phase 1 Exit Criteria**: `pytest` passes all Phase 1 tests completely offline with zero LLM calls; append-only replay integrity and citation invariants are verified.
@@ -68,7 +68,7 @@
   - Upstream incident read tools (3-column reportable view, verbatim transcript evidence, *Pending Verification* items, rendered initial report by `incident_id`)
   - `sqlId` / guarded SQL execution + automatic group-chat fusion
   - Structured chart emitter (bar / line / pie)
-- [x] `P3.7` Implement `command/memory.py` (`MessageTrimHook` keeping recent turns, stripping duplicate instructions & orphan tool responses) and `command/agent.py` (ReAct loop with step limit & offline replay support)
+- [x] `P3.7` Implement `command/memory.py` (message sanitization/trimming; `MessageTrimHook` later retired in favor of `ContextCompactor`) and `command/agent.py` (ReAct loop with step limit & offline replay support)
 - [x] `P3.8` Add end-to-end cross-pipeline integration test: upstream intake creates `incident_id` → downstream command Q&A queries both upstream verified facts/quotes and sandbox resources/group chat
 
 **Phase 3 Exit Criteria**: `pytest` verifies 3-tier routing, `sqlglot` AST blocking all unsafe SQL, upstream-to-downstream `incident_id` fusion, group-chat auto-fusion, chart payloads, and message trimming in `offline` mode.
@@ -92,5 +92,6 @@
 - [x] Unified multi-source situation timeline (`caller_unverified` / `group_live` / `field_confirmed`) and non-destructive upstream-to-`incidents` projection
 - [x] Pi-inspired append-only session tree compaction (`session_entries` + `active_leaf_id`), tool-output pruning, and branch-aware `/api/conversations/{id}/messages|tree|compact|branch` endpoints
 - [x] Full-repo P0/P1/P2 audit hardening (`initial.*` → 23-slot red lines, located-only evidence filtering, SQL domain-table allowlist, `A_v2` intake contract gate, multi-segment `state_version` progression, dynamic SQL time windows, and live streaming tool-prelude isolation)
+- [x] Full-repo simplification & legacy-layer retirement (scoped `A_v2` schema/contracts to `task_input` entry gate, removed internal code-to-code re-validation & post-commit replay self-check, retired legacy `chat_messages` table, `extraction_proposal.2` codec & `MessageTrimHook`, consolidated LLM/storage/command/API/CLI duplication)
 - Optional local speaker diarization runtime plugin (e.g. `sherpa-onnx`) feeding `align_speaker_id` / `transcribe_audio_to_task_input`
 - Optional frontend web UI consuming `/api/chat/stream`

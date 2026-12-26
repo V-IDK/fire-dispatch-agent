@@ -245,22 +245,6 @@ CREATE TABLE IF NOT EXISTS conversations (
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
 
-CREATE TABLE IF NOT EXISTS chat_messages (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    conversation_id TEXT NOT NULL,
-    turn_id TEXT,
-    question TEXT NOT NULL,
-    answer TEXT NOT NULL,
-    thinking TEXT,
-    result_sets_json TEXT,
-    charts_json TEXT,
-    incident_id TEXT,
-    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
-);
-
-CREATE INDEX IF NOT EXISTS idx_chat_messages_conv
-    ON chat_messages (conversation_id, id);
-
 CREATE TABLE IF NOT EXISTS session_entries (
     entry_id TEXT PRIMARY KEY,
     conversation_id TEXT NOT NULL,

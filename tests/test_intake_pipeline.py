@@ -227,8 +227,8 @@ def test_intake_enforces_a_v2_contract_and_increments_multisegment_state_version
     repo = StorageRepository(db_path)
     views = repo.get_incident_views(part2["case"]["incident_id"], call_id=part2["case"]["call_id"])
     assert views[0]["state_version"] == 2
-    assert repo.replay_state(part2["case"]["call_id"], batch_id="sv_1")["state_version"] == 1
-    assert repo.replay_state(part2["case"]["call_id"], batch_id="sv_2")["state_version"] == 2
+    assert repo.get_batch_state_version(part2["case"]["call_id"], "sv_1") == 1
+    assert repo.get_batch_state_version(part2["case"]["call_id"], "sv_2") == 2
 
 
 def test_audio_speaker_alignment_and_cli_wav_error_path(
@@ -258,7 +258,7 @@ def test_audio_speaker_alignment_and_cli_wav_error_path(
 
 
 def test_rows_schema_uses_defs_and_keeps_serialized_size_compact() -> None:
-    from fire_dispatch_agent.intake.proposal import ROWS_SCHEMA, check_schema
+    from fire_dispatch_agent.intake.proposal import ROWS_SCHEMA
     from fire_dispatch_agent.json_utils import StrictValidator
 
     assert "$defs" in ROWS_SCHEMA
@@ -280,4 +280,3 @@ def test_rows_schema_uses_defs_and_keeps_serialized_size_compact() -> None:
         "issues": [{"code": "NO_EXTRACTABLE_CONTENT", "description": "空", "refs": []}],
     }
     StrictValidator(ROWS_SCHEMA).validate(sample)
-    check_schema(sample, ROWS_SCHEMA)

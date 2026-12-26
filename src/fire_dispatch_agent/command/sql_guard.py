@@ -65,7 +65,7 @@ _ALLOWED_ROOTS: tuple[type[exp.Expression], ...] = tuple(
 
 
 # Domain tables explicitly permitted for command Q&A read-only SQL.
-# Excludes internal/private tables (`conversations`, `chat_messages`, `session_entries`,
+# Excludes internal/private tables (`conversations`, `session_entries`,
 # `pipeline_checkpoints`, `admission_events`, `admission_batches`, `sqlite_*`).
 DEFAULT_ALLOWED_SQL_TABLES: frozenset[str] = frozenset(
     {

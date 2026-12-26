@@ -13,7 +13,7 @@ import json
 from copy import deepcopy
 from typing import Any
 
-from fire_dispatch_agent.admission.contracts import canonical_hash
+from fire_dispatch_agent.json_utils import canonical_hash
 from fire_dispatch_agent.llm.gateway import LLMClient
 
 SPEAKER_ROLES_SCHEMA: dict[str, Any] = {
@@ -74,10 +74,8 @@ def validate_role_evidence(
 
     Mixed caller+dispatcher evidence or empty evidence downgrades to `unknown`.
     """
-    if (
-        not isinstance(result, dict)
-        or set(result) != {"groups"}
-        or not isinstance(result["groups"], list)
+    if not isinstance(result, dict) or set(result) != {"groups"} or not isinstance(
+        result["groups"], list
     ):
         raise ValueError("Expected a JSON object with a single 'groups' array")
 
@@ -124,9 +122,13 @@ def validate_role_evidence(
     return decisions
 
 
-def recompute_task_content_hash(task_input: dict[str, Any]) -> dict[str, Any]:
+def recompute_task_content_hash(
+    task_input: dict[str, Any],
+    *,
+    in_place: bool = False,
+) -> dict[str, Any]:
     """Deterministically recompute `case.content_hash` and `case.text_version` from turns."""
-    updated = deepcopy(task_input)
+    updated = task_input if in_place else deepcopy(task_input)
     canonical_turns = [
         {
             "turn_id": t["turn_id"],
@@ -156,22 +158,27 @@ def infer_speaker_roles(
         {"role": "system", "content": SPEAKER_ROLES_SYSTEM_PROMPT},
         {"role": "user", "content": json.dumps(role_input, ensure_ascii=False)},
     ]
+    captured: list[dict[str, dict[str, Any]]] = []
+
+    def _validate_once(res: Any) -> None:
+        captured[:] = [validate_role_evidence(res, role_input)]
+
     try:
         raw_result = llm_client.complete_json(
             messages,
             stage="speaker_roles",
             json_schema=SPEAKER_ROLES_SCHEMA,
             metadata={"call_id": case.get("call_id"), "incident_id": case.get("incident_id")},
-            post_validator=lambda res: validate_role_evidence(res, role_input),
+            post_validator=_validate_once,
         )
-        decisions = validate_role_evidence(raw_result, role_input)
+        decisions = captured[0] if captured else validate_role_evidence(raw_result, role_input)
     except Exception as exc:
         return task_input, {
             "status": "rejected",
             "error_type": type(exc).__name__,
             "error": str(exc),
             "groups": {},
-            "source_case": deepcopy(case),
+            "source_case": dict(case),
         }
 
     updated = deepcopy(task_input)
@@ -183,12 +190,12 @@ def infer_speaker_roles(
             changed = True
 
     if changed:
-        updated = recompute_task_content_hash(updated)
+        recompute_task_content_hash(updated, in_place=True)
 
     return updated, {
         "status": "success",
         "changed": changed,
         "groups": decisions,
-        "source_case": deepcopy(case),
-        "updated_case": deepcopy(updated["case"]),
+        "source_case": dict(case),
+        "updated_case": dict(updated["case"]),
     }

@@ -19,7 +19,6 @@ from fire_dispatch_agent.reporting.verifier import (
     ROUTE_REQUEST,
     SLOT_SOURCES,
     count_supported,
-    validate_initial_fields,
     validate_route,
 )
 from fire_dispatch_agent.storage.repository import StorageRepository
@@ -99,9 +98,6 @@ def build_automatic_initial_fields(
     call_label: str | None = None,
 ) -> dict[str, Any]:
     """Extract verified `initial.*` sections and pending verification checks from a 3-col view."""
-    if view.get("schema_version") != "reportable_view.1" or view["case_ref"] != task_input["case"]:
-        raise ValueError("Reportable view does not match task_input case_ref")
-
     fields: dict[str, dict[str, Any]] = {
         key: {"status": "not_stated", "value": None, "evidence": []} for key, _ in INITIAL_FIELDS
     }
@@ -130,32 +126,31 @@ def build_automatic_initial_fields(
             continue
 
         value = fact.get("proposed_value")
-        supporting_ev: dict[str, Any] | None = None
         if key in COUNT_FIELDS:
             if pending_candidate or fact.get("polarity") != "positive":
                 continue
             supporting_ev = next(
-                (ev for ev in located_evidences if count_supported(value, ev["quote"])),
-                None,
+                (ev for ev in located_evidences if count_supported(value, ev["quote"])), None
             )
         else:
             if not isinstance(value, str) or not value.strip():
                 continue
-            supporting_ev = next(
-                (ev for ev in located_evidences if value in ev["quote"]),
-                None,
-            )
+            supporting_ev = next((ev for ev in located_evidences if value in ev["quote"]), None)
         if supporting_ev is None:
             continue
 
-        role = supporting_ev["source_kind"]
-        citations: list[dict[str, Any]] = []
-        for ev in located_evidences:
-            cit = {k: ev[k] for k in ("turn_id", "start", "end", "quote")}
-            cit["role"] = ev["source_kind"]
-            citations.append(cit)
+        citations = [
+            {
+                "turn_id": ev["turn_id"],
+                "start": ev["start"],
+                "end": ev["end"],
+                "quote": ev["quote"],
+                "role": ev["source_kind"],
+            }
+            for ev in located_evidences
+        ]
         uncertain = pending_attribution or fact.get("epistemic") in {"estimated", "uncertain"}
-        observations[key].append((value, role, citations, uncertain))
+        observations[key].append((value, supporting_ev["source_kind"], citations, uncertain))
 
     role_prefix = {"caller": "来电人称", "dispatcher": "接警员称", "third_party": "第三方称"}
     for key, records in observations.items():
@@ -192,13 +187,12 @@ def build_automatic_initial_fields(
         for key, label in INITIAL_FIELDS
         if fields[key]["status"] == "uncertain" or (REPORT_RELATION_PREFIX + key) in held_relations
     ]
-    # Also surface critical unmentioned count fields in pending verification checks
     if fields["trapped_count"]["status"] == "not_stated":
         checks.append("核实现场是否有人被困及具体人数（通话未明确）。")
     if fields["injured_count"]["status"] == "not_stated":
         checks.append("核实现场人员伤亡情况（通话未提及，严禁默认无伤亡）。")
 
-    plan = {
+    return {
         "schema_version": AUTO_INITIAL_SCHEMA,
         "call_label": call_label or task_input["case"]["call_id"],
         "case_ref": task_input["case"],
@@ -206,8 +200,6 @@ def build_automatic_initial_fields(
         "review_checks": list(dict.fromkeys(checks)),
         "semantic_validation": "not_performed",
     }
-    validate_initial_fields(plan, task_input)
-    return plan
 
 
 def route_initial_report(
@@ -231,21 +223,23 @@ def route_initial_report(
             "status": "unknown",
         }
 
-    material = {
-        "task": ROUTE_REQUEST,
+    route_ctx = {
         "facts": facts,
         "categories": INCIDENT_CATEGORIES,
         "templates": list(REPORT_TEMPLATES),
     }
     messages = [
         {"role": "system", "content": ROUTE_SYSTEM_PROMPT},
-        {"role": "user", "content": json.dumps(material, ensure_ascii=False)},
+        {
+            "role": "user",
+            "content": json.dumps({"task": ROUTE_REQUEST, **route_ctx}, ensure_ascii=False),
+        },
     ]
-    route_ctx = {
-        "facts": facts,
-        "categories": INCIDENT_CATEGORIES,
-        "templates": list(REPORT_TEMPLATES),
-    }
+    captured: list[dict[str, Any]] = []
+
+    def _validate_once(res: Any) -> None:
+        captured[:] = [validate_route(res["initial_route"], route_ctx)]
+
     parsed = llm_client.complete_json(
         messages,
         stage="initial_report_route",
@@ -254,19 +248,16 @@ def route_initial_report(
             "call_id": plan["case_ref"].get("call_id"),
             "incident_id": plan["case_ref"].get("incident_id"),
         },
-        post_validator=lambda res: validate_route(res["initial_route"], route_ctx),
+        post_validator=_validate_once,
     )
-    route = validate_route(parsed["initial_route"], route_ctx)
+    route = captured[0] if captured else validate_route(parsed["initial_route"], route_ctx)
     category = route["category_code"]
-    # Smoke/preliminary fire stays labeled "疑似火情" unless confirmed
     name = "疑似火情" if category == "10000" else INCIDENT_CATEGORIES.get(category or "", "待核")
     return {**route, "category_name": name, "status": "preliminary" if category else "unknown"}
 
 
 def render_initial_report(plan: dict[str, Any]) -> str:
     """Render verified `T001` or `T005` Markdown initial report with *Pending Verification* list."""
-    automatic = plan["schema_version"] == AUTO_INITIAL_SCHEMA
-    source = "接警转写与准入结果" if automatic else "已登记接警转写"
     routing = plan.get("routing")
     title = "警情初报底稿"
     if routing and routing["category_code"]:
@@ -279,7 +270,7 @@ def render_initial_report(plan: dict[str, Any]) -> str:
         "",
         f"**警情ID**　{plan['case_ref'].get('incident_id', '未绑定')}",
         f"**通话**　{plan['call_label']}",
-        f"**来源**　{source}",
+        "**来源**　接警转写与准入结果",
         "",
         "## 接报要素",
         "",
@@ -315,10 +306,7 @@ def render_initial_report(plan: dict[str, Any]) -> str:
                 row_label = "事件性质与描述"
         field = plan["fields"][key]
         if field["status"] == "not_stated":
-            if automatic:
-                value: Any = "未取得明确人数" if key in COUNT_FIELDS else "未取得可填写信息"
-            else:
-                value = "通话未报出具体人数" if key in COUNT_FIELDS else "通话未说明"
+            value: Any = "未取得明确人数" if key in COUNT_FIELDS else "未取得可填写信息"
         else:
             value = field["value"]
             if key in COUNT_FIELDS:
@@ -340,6 +328,7 @@ def generate_and_persist_initial_report(
     task_input: dict[str, Any],
     llm_client: LLMClient,
     db_path: str | Path,
+    repo: StorageRepository | None = None,
     call_label: str | None = None,
     handoff_status: str = "ready_for_report",
 ) -> dict[str, Any]:
@@ -351,8 +340,8 @@ def generate_and_persist_initial_report(
 
     report_id = f"RPT_{uuid.uuid4().hex[:12]}"
     case = task_input["case"]
-    repo = StorageRepository(db_path)
-    repo.save_incident_report(
+    storage = repo or StorageRepository(db_path)
+    storage.save_incident_report(
         report_id=report_id,
         incident_id=case["incident_id"],
         call_id=case["call_id"],
@@ -369,12 +358,17 @@ def generate_and_persist_initial_report(
         "report_id": report_id,
         "incident_id": case["incident_id"],
         "call_id": case["call_id"],
+        "template_id": routing["template_id"],
+        "category_code": routing["category_code"],
+        "category_name": routing["category_name"],
+        "district": routing["district"],
+        "handoff_status": handoff_status,
         "routing": routing,
         "fact_plan": plan,
         "review_checks": plan["review_checks"],
         "markdown": markdown,
     }
-    repo.upsert_incident_from_upstream(
+    storage.upsert_incident_from_upstream(
         incident_id=case["incident_id"],
         call_id=case["call_id"],
         view=view,

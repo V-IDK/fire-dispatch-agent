@@ -1,4 +1,4 @@
-"""Evidence verification, A_v2 contract validation, 23-slot rules, and 7-op DAG engine."""
+"""Evidence verification, A_v2 task_input validation, 23-slot rules, and 7-op DAG engine."""
 
 from fire_dispatch_agent.admission.contracts import (
     assert_valid,
@@ -22,8 +22,6 @@ from fire_dispatch_agent.admission.errors import (
     StateConflictError,
 )
 from fire_dispatch_agent.admission.evidence import (
-    materialize_for_admission,
-    use_turn_ids,
     verify_case_identity,
     verify_evidence_slices,
 )
@@ -50,11 +48,9 @@ __all__ = [
     "execute_admission",
     "json_dumps_canonical",
     "load_field_definitions",
-    "materialize_for_admission",
     "resolve_slot_name",
     "strict_json_loads",
     "topological_order",
-    "use_turn_ids",
     "validate_admission_inputs",
     "validate_document",
     "validate_slot_redlines",

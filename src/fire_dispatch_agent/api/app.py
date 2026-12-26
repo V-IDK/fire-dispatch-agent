@@ -25,33 +25,14 @@ from fire_dispatch_agent.api.schemas import (
     IntakeResponse,
 )
 from fire_dispatch_agent.command.agent import CommandAgent
-from fire_dispatch_agent.command.sql_guard import execute_readonly_sql
 from fire_dispatch_agent.config import Settings, get_settings
 from fire_dispatch_agent.intake.pipeline import run_intake_pipeline
 from fire_dispatch_agent.observability import build_tracer_from_settings, use_tracer
-from fire_dispatch_agent.storage.repository import StorageRepository
 from fire_dispatch_agent.storage.sandbox import seed_sandbox
 
 
-def _extract_report_fields(
-    report: dict[str, Any] | None,
-) -> tuple[str | None, str | None, list[str], dict[str, Any] | None]:
-    if not report:
-        return None, None, [], None
-    routing = report.get("routing")
-    if routing is None and isinstance(report.get("fact_plan"), dict):
-        routing = report["fact_plan"].get("routing")
-    template_id = report.get("template_id")
-    if template_id is None and isinstance(routing, dict):
-        template_id = routing.get("template_id")
-    markdown = report.get("markdown")
-    review_checks = list(report.get("review_checks") or [])
-    return template_id, markdown, review_checks, routing
-
-
 def _format_sse(event: str, payload: dict[str, Any]) -> str:
-    data = json.dumps(payload, ensure_ascii=False)
-    return f"event: {event}\ndata: {data}\n\n"
+    return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
 def create_app(
@@ -62,15 +43,13 @@ def create_app(
 ) -> FastAPI:
     """Build the unified Fire Dispatch Agent FastAPI application."""
     cfg = settings or get_settings()
-    resolved_db = (
-        Path(db_path).resolve() if db_path is not None else cfg.resolve_path(cfg.sandbox_db)
-    )
+    resolved_db = Path(db_path).resolve() if db_path is not None else cfg.resolved_sandbox_db
     if auto_seed:
         seed_sandbox(resolved_db)
 
     tracer = build_tracer_from_settings(cfg)
-    repo = StorageRepository(resolved_db)
     agent = CommandAgent(settings=cfg, db_path=resolved_db)
+    repo = agent.repo
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -108,13 +87,18 @@ def create_app(
     app.state.repo = repo
     app.state.agent = agent
 
+    def _require_conversation(conversation_id: str) -> dict[str, Any]:
+        conv = repo.get_conversation(conversation_id)
+        if conv is None:
+            raise HTTPException(
+                status_code=404, detail=f"Conversation {conversation_id!r} not found."
+            )
+        return conv
+
     @app.get("/health", response_model=HealthResponse)
     def health() -> HealthResponse:
         return HealthResponse(
-            status="ok",
-            mode=cfg.mode,
-            version=__version__,
-            db_path=str(resolved_db),
+            status="ok", mode=cfg.mode, version=__version__, db_path=str(resolved_db)
         )
 
     @app.post("/api/intake", response_model=IntakeResponse)
@@ -133,7 +117,7 @@ def create_app(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
         view = result.get("view") or {}
-        template_id, markdown, checks, routing = _extract_report_fields(result.get("report"))
+        report = result.get("report") or {}
         return IntakeResponse(
             incident_id=str(result["incident_id"]),
             call_id=str(result["call_id"]),
@@ -147,10 +131,10 @@ def create_app(
             disputed_fact_count=len(view.get("disputed_facts", [])),
             pending_candidate_count=len(view.get("pending_candidates", [])),
             evidence_count=len(view.get("evidence", [])),
-            report_template_id=template_id,
-            report_markdown=markdown,
-            review_checks=checks,
-            routing=routing,
+            report_template_id=report.get("template_id"),
+            report_markdown=report.get("markdown"),
+            review_checks=list(report.get("review_checks") or []),
+            routing=report.get("routing"),
             role_audit=result.get("role_audit"),
         )
 
@@ -159,59 +143,13 @@ def create_app(
         clean_id = incident_id.strip()
         if not clean_id:
             raise HTTPException(status_code=400, detail="incident_id must not be empty")
-
-        views = repo.get_incident_views(clean_id)
-        reports = repo.get_incident_reports(clean_id)
-
-        inc_q = execute_readonly_sql(
-            resolved_db,
-            "SELECT * FROM incidents WHERE incident_id = ?",
-            params=(clean_id,),
-            max_rows=5,
-        )
-        units_q = execute_readonly_sql(
-            resolved_db,
-            "SELECT * FROM dispatched_units WHERE incident_id = ? ORDER BY dispatched_at ASC",
-            params=(clean_id,),
-            max_rows=100,
-        )
-        updates_q = execute_readonly_sql(
-            resolved_db,
-            "SELECT * FROM field_updates WHERE incident_id = ? ORDER BY reported_at DESC",
-            params=(clean_id,),
-            max_rows=100,
-        )
-        group_messages = repo.query_group_messages(clean_id)
-
-        if not views and not reports and not inc_q.rows:
+        dossier = repo.get_incident_dossier(clean_id)
+        if dossier is None:
             raise HTTPException(
                 status_code=404,
                 detail=f"Incident {clean_id!r} not found in upstream ledger or sandbox.",
             )
-
-        timeline = repo.build_incident_timeline(clean_id)
-        latest_view = views[0]["view"] if views else None
-        latest_report = reports[0] if reports else None
-        return {
-            "incident_id": clean_id,
-            "sandbox_incident": inc_q.rows[0] if inc_q.rows else None,
-            "dispatched_units": units_q.rows,
-            "field_updates": updates_q.rows,
-            "group_messages": group_messages,
-            "upstream_view": latest_view,
-            "upstream_views": views,
-            "upstream_views_count": len(views),
-            "initial_report": latest_report,
-            "initial_reports": reports,
-            "initial_reports_count": len(reports),
-            "situation_timeline": {
-                "has_on_site_feedback": timeline["has_on_site_feedback"],
-                "source_counts": timeline["source_counts"],
-                "latest_by_source": timeline["latest_by_source"],
-                "latest_overall": timeline["latest_overall"],
-                "timeline": timeline["timeline"],
-            },
-        }
+        return dossier
 
     @app.post("/api/chat", response_model=ChatResponse)
     def chat_sync(req: ChatRequest) -> ChatResponse:
@@ -225,22 +163,7 @@ def create_app(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return ChatResponse(
-            conversation_id=res.conversation_id,
-            incident_id=res.incident_id,
-            leaf_entry_id=res.leaf_entry_id,
-            compaction=res.compaction,
-            route_tier=res.route_tier,
-            scenario_id=res.scenario_id,
-            answer=res.answer,
-            thinking=res.thinking,
-            result_sets=res.result_sets,
-            charts=res.charts,
-            group_messages=res.group_messages,
-            upstream_context=res.upstream_context,
-            situation_timeline=res.situation_timeline,
-            trace_id=res.trace_id,
-        )
+        return ChatResponse.model_validate(res)
 
     @app.post("/api/chat/stream")
     async def chat_stream(req: ChatRequest) -> StreamingResponse:
@@ -269,31 +192,23 @@ def create_app(
         )
 
     @app.get("/api/conversations")
-    def list_conversations(
-        user_id: str | None = Query(default=None),
-    ) -> dict[str, Any]:
+    def list_conversations(user_id: str | None = Query(default=None)) -> dict[str, Any]:
         convs = repo.list_conversations(user_id=user_id)
         return {"conversations": convs, "count": len(convs)}
 
     @app.get("/api/conversations/{conversation_id}/messages")
     def get_conversation_messages(
-        conversation_id: str,
-        leaf_id: str | None = Query(default=None),
+        conversation_id: str, leaf_id: str | None = Query(default=None)
     ) -> dict[str, Any]:
         try:
             msgs = repo.list_chat_messages(conversation_id, leaf_id=leaf_id)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {
-            "conversation_id": conversation_id,
-            "messages": msgs,
-            "count": len(msgs),
-        }
+        return {"conversation_id": conversation_id, "messages": msgs, "count": len(msgs)}
 
     @app.get("/api/conversations/{conversation_id}/tree")
     def get_conversation_tree(
-        conversation_id: str,
-        leaf_id: str | None = Query(default=None),
+        conversation_id: str, leaf_id: str | None = Query(default=None)
     ) -> dict[str, Any]:
         tree = repo.get_session_tree(conversation_id)
         if not tree["exists"]:
@@ -317,14 +232,9 @@ def create_app(
 
     @app.post("/api/conversations/{conversation_id}/compact")
     async def compact_conversation(
-        conversation_id: str,
-        req: CompactRequest | None = None,
+        conversation_id: str, req: CompactRequest | None = None
     ) -> dict[str, Any]:
-        conv = repo.get_conversation(conversation_id)
-        if conv is None:
-            raise HTTPException(
-                status_code=404, detail=f"Conversation {conversation_id!r} not found."
-            )
+        _require_conversation(conversation_id)
         body = req or CompactRequest()
         try:
             return await agent.acompact_conversation(
@@ -339,14 +249,9 @@ def create_app(
 
     @app.post("/api/conversations/{conversation_id}/branch")
     def switch_conversation_branch(
-        conversation_id: str,
-        req: BranchSwitchRequest,
+        conversation_id: str, req: BranchSwitchRequest
     ) -> dict[str, Any]:
-        conv = repo.get_conversation(conversation_id)
-        if conv is None:
-            raise HTTPException(
-                status_code=404, detail=f"Conversation {conversation_id!r} not found."
-            )
+        _require_conversation(conversation_id)
         try:
             return repo.switch_conversation_leaf(conversation_id, req.leaf_id)
         except ValueError as exc:
@@ -356,21 +261,14 @@ def create_app(
     def delete_conversation_rest(conversation_id: str) -> ConversationDeleteResponse:
         deleted_rows = repo.delete_conversation(conversation_id)
         return ConversationDeleteResponse(
-            conversation_id=conversation_id,
-            deleted=deleted_rows > 0,
-            deleted_rows=deleted_rows,
+            conversation_id=conversation_id, deleted=deleted_rows > 0, deleted_rows=deleted_rows
         )
 
     @app.post("/api/conversations/delete", response_model=ConversationDeleteResponse)
     def delete_conversation_compat(
         conversation_id: str = Query(..., min_length=1),
     ) -> ConversationDeleteResponse:
-        deleted_rows = repo.delete_conversation(conversation_id)
-        return ConversationDeleteResponse(
-            conversation_id=conversation_id,
-            deleted=deleted_rows > 0,
-            deleted_rows=deleted_rows,
-        )
+        return delete_conversation_rest(conversation_id)
 
     @app.get("/api/traces")
     def list_traces(

@@ -3,7 +3,7 @@
 Zero mandatory third-party dependencies:
 - Propagates `trace_id` and `parent_span_id` across sync calls, async coroutines, and
   `asyncio.to_thread` worker threads via Python stdlib `contextvars`.
-- Redacts sensitive attribute keys (e.g. API keys, auth headers, passwords) automatically.
+- Redacts sensitive attribute keys/values (API keys, auth headers, passwords) automatically.
 - Maintains a bounded thread-safe in-memory ring buffer for live inspection (`/api/traces`).
 - Optionally appends finished spans to a JSONL file (`FDA_TRACE_PATH`) and/or bridges to
   OpenTelemetry (`FDA_TRACE_OTEL_ENABLED=true`, optional `[otel]` extra).
@@ -18,9 +18,9 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Iterator
-from contextlib import asynccontextmanager, contextmanager
-from dataclasses import dataclass, field
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, Protocol
@@ -79,20 +79,12 @@ def _redact_secret_values(text: str) -> str:
     cleaned = _BEARER_VALUE_RE.sub(r"\1[REDACTED]", text)
     cleaned = _API_KEY_VALUE_RE.sub("[REDACTED_KEY]", cleaned)
     cleaned = _QUERY_SECRET_RE.sub(r"\1=[REDACTED]", cleaned)
-    cleaned = _URL_BASIC_AUTH_RE.sub(r"\1[REDACTED]@", cleaned)
-    return cleaned
+    return _URL_BASIC_AUTH_RE.sub(r"\1[REDACTED]@", cleaned)
 
 
 def _sanitize_value(value: Any, *, max_chars: int = _DEFAULT_MAX_ATTR_CHARS) -> Any:
     if value is None or isinstance(value, (bool, int, float)):
         return value
-    if isinstance(value, str):
-        redacted = _redact_secret_values(value)
-        if len(redacted) > max_chars:
-            return f"{redacted[:max_chars]}…(len={len(redacted)})"
-        return redacted
-    if isinstance(value, Path):
-        return _redact_secret_values(str(value))
     if isinstance(value, (list, tuple)):
         return [_sanitize_value(v, max_chars=max_chars) for v in list(value)[:30]]
     if isinstance(value, dict):
@@ -104,8 +96,10 @@ def _sanitize_value(value: Any, *, max_chars: int = _DEFAULT_MAX_ATTR_CHARS) -> 
             )
             for k, v in list(value.items())[:30]
         }
-    text = _redact_secret_values(str(value))
-    return text if len(text) <= max_chars else f"{text[:max_chars]}…(len={len(text)})"
+    redacted = _redact_secret_values(str(value))
+    if isinstance(value, Path) or len(redacted) <= max_chars:
+        return redacted
+    return f"{redacted[:max_chars]}…(len={len(redacted)})"
 
 
 def sanitize_attributes(
@@ -116,14 +110,12 @@ def sanitize_attributes(
     """Redact sensitive keys and truncate overly long strings for safe span recording."""
     if not attributes:
         return {}
-    cleaned: dict[str, Any] = {}
-    for raw_k, raw_v in attributes.items():
-        key = str(raw_k)
-        if _is_sensitive_key(key):
-            cleaned[key] = "[REDACTED]"
-        else:
-            cleaned[key] = _sanitize_value(raw_v, max_chars=max_chars)
-    return cleaned
+    return {
+        str(k): "[REDACTED]"
+        if _is_sensitive_key(str(k))
+        else _sanitize_value(v, max_chars=max_chars)
+        for k, v in attributes.items()
+    }
 
 
 @dataclass(frozen=True)
@@ -133,11 +125,7 @@ class SpanEvent:
     attributes: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "name": self.name,
-            "timestamp": self.timestamp,
-            "attributes": dict(self.attributes),
-        }
+        return asdict(self)
 
 
 @dataclass(frozen=True)
@@ -157,25 +145,100 @@ class SpanRecord:
     events: tuple[SpanEvent, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "trace_id": self.trace_id,
-            "span_id": self.span_id,
-            "parent_span_id": self.parent_span_id,
-            "name": self.name,
-            "kind": self.kind,
-            "start_time": self.start_time,
-            "end_time": self.end_time,
-            "duration_ms": self.duration_ms,
-            "status": self.status,
-            "error_type": self.error_type,
-            "error_message": self.error_message,
-            "attributes": dict(self.attributes),
-            "events": [e.to_dict() for e in self.events],
-        }
+        data = asdict(self)
+        data["events"] = [asdict(e) for e in self.events]
+        return data
 
 
 class SpanExporter(Protocol):
     def export(self, span: SpanRecord) -> None: ...
+
+
+def _summarize_spans(
+    trace_id: str,
+    spans: list[SpanRecord],
+    *,
+    roots: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    if roots is not None:
+        root_name = roots[0]["name"] if roots else spans[0].name
+        root_durations = [float(r["duration_ms"]) for r in roots]
+    else:
+        span_ids = {sp.span_id for sp in spans}
+        root_spans = sorted(
+            (sp for sp in spans if not sp.parent_span_id or sp.parent_span_id not in span_ids),
+            key=lambda s: s.start_time,
+        ) or [spans[0]]
+        root_name = root_spans[0].name
+        root_durations = [float(r.duration_ms) for r in root_spans]
+
+    incident_id = next(
+        (str(sp.attributes["incident_id"]) for sp in spans if sp.attributes.get("incident_id")),
+        None,
+    )
+    llm_spans = [sp for sp in spans if sp.kind == "llm"]
+    error_count = sum(1 for sp in spans if sp.status == "error")
+    start_iso = min(sp.start_time for sp in spans)
+    end_iso = max(sp.end_time for sp in spans)
+    duration_ms = root_durations[0]
+    if len(root_durations) > 1:
+        try:
+            wall_ms = (
+                datetime.fromisoformat(end_iso) - datetime.fromisoformat(start_iso)
+            ).total_seconds() * 1000.0
+            duration_ms = round(max(wall_ms, max(root_durations)), 2)
+        except ValueError:
+            duration_ms = max(root_durations)
+
+    return {
+        "trace_id": trace_id,
+        "root_name": root_name,
+        "incident_id": incident_id,
+        "start_time": start_iso,
+        "end_time": end_iso,
+        "duration_ms": duration_ms,
+        "status": "error" if error_count > 0 else "ok",
+        "span_count": len(spans),
+        "llm_call_count": len(llm_spans),
+        "tool_call_count": sum(1 for sp in spans if sp.kind == "tool"),
+        "retrieval_count": sum(1 for sp in spans if sp.kind == "retrieval"),
+        "error_count": error_count,
+        "input_tokens": sum(int(sp.attributes.get("llm.input_tokens") or 0) for sp in llm_spans),
+        "output_tokens": sum(int(sp.attributes.get("llm.output_tokens") or 0) for sp in llm_spans),
+        "reasoning_tokens": sum(
+            int(sp.attributes.get("llm.reasoning_tokens") or 0) for sp in llm_spans
+        ),
+        "total_tokens": sum(int(sp.attributes.get("llm.total_tokens") or 0) for sp in llm_spans),
+    }
+
+
+def build_trace_tree(trace_id: str, spans: list[SpanRecord]) -> dict[str, Any]:
+    """Assemble flat spans of a trace into a nested parent-child tree + rollup summary."""
+    nodes: dict[str, dict[str, Any]] = {
+        sp.span_id: {**sp.to_dict(), "children": []} for sp in spans
+    }
+    roots: list[dict[str, Any]] = []
+    for sp in spans:
+        node = nodes[sp.span_id]
+        if sp.parent_span_id and sp.parent_span_id in nodes:
+            nodes[sp.parent_span_id]["children"].append(node)
+        else:
+            roots.append(node)
+
+    def _sort_children(node: dict[str, Any]) -> None:
+        node["children"].sort(key=lambda c: c["start_time"])
+        for child in node["children"]:
+            _sort_children(child)
+
+    roots.sort(key=lambda r: r["start_time"])
+    for root in roots:
+        _sort_children(root)
+
+    return {
+        "trace_id": trace_id,
+        "summary": _summarize_spans(trace_id, spans, roots=roots),
+        "roots": roots,
+    }
 
 
 class InMemoryTraceStore:
@@ -210,9 +273,7 @@ class InMemoryTraceStore:
 
     def get_trace_tree(self, trace_id: str) -> dict[str, Any] | None:
         spans = self.get_spans(trace_id)
-        if not spans:
-            return None
-        return build_trace_tree(trace_id, spans)
+        return build_trace_tree(trace_id, spans) if spans else None
 
     def list_traces(
         self,
@@ -227,8 +288,7 @@ class InMemoryTraceStore:
         for trace_id, spans in items:
             if not spans:
                 continue
-            tree = build_trace_tree(trace_id, spans)
-            summary = tree["summary"]
+            summary = _summarize_spans(trace_id, spans)
             if incident_id and summary.get("incident_id") != incident_id:
                 continue
             summaries.append(summary)
@@ -261,122 +321,43 @@ def load_jsonl_spans(path: str | Path) -> list[SpanRecord]:
     if not file_path.is_file():
         return []
     records: list[SpanRecord] = []
-    for line in file_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        if not line.strip():
-            continue
-        try:
-            raw = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(raw, dict):
-            continue
-        try:
-            events = tuple(
-                SpanEvent(
-                    name=str(e["name"]),
-                    timestamp=str(e["timestamp"]),
-                    attributes=dict(e.get("attributes") or {}),
+    with file_path.open("r", encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            if not line.strip():
+                continue
+            try:
+                raw = json.loads(line)
+                if not isinstance(raw, dict):
+                    continue
+                events = tuple(
+                    SpanEvent(
+                        name=str(e["name"]),
+                        timestamp=str(e["timestamp"]),
+                        attributes=dict(e.get("attributes") or {}),
+                    )
+                    for e in raw.get("events") or []
+                    if isinstance(e, dict) and "name" in e and "timestamp" in e
                 )
-                for e in raw.get("events") or []
-                if isinstance(e, dict) and "name" in e and "timestamp" in e
-            )
-            records.append(
-                SpanRecord(
-                    trace_id=str(raw["trace_id"]),
-                    span_id=str(raw["span_id"]),
-                    parent_span_id=raw.get("parent_span_id"),
-                    name=str(raw["name"]),
-                    kind=raw.get("kind", "internal"),
-                    start_time=str(raw["start_time"]),
-                    end_time=str(raw["end_time"]),
-                    duration_ms=float(raw["duration_ms"]),
-                    status=raw.get("status", "ok"),
-                    error_type=raw.get("error_type"),
-                    error_message=raw.get("error_message"),
-                    attributes=dict(raw.get("attributes") or {}),
-                    events=events,
+                records.append(
+                    SpanRecord(
+                        trace_id=str(raw["trace_id"]),
+                        span_id=str(raw["span_id"]),
+                        parent_span_id=raw.get("parent_span_id"),
+                        name=str(raw["name"]),
+                        kind=raw.get("kind", "internal"),
+                        start_time=str(raw["start_time"]),
+                        end_time=str(raw["end_time"]),
+                        duration_ms=float(raw["duration_ms"]),
+                        status=raw.get("status", "ok"),
+                        error_type=raw.get("error_type"),
+                        error_message=raw.get("error_message"),
+                        attributes=dict(raw.get("attributes") or {}),
+                        events=events,
+                    )
                 )
-            )
-        except (KeyError, TypeError, ValueError):
-            continue
+            except (KeyError, TypeError, ValueError):
+                continue
     return records
-
-
-def build_trace_tree(trace_id: str, spans: list[SpanRecord]) -> dict[str, Any]:
-    """Assemble flat spans of a trace into a nested parent-child tree + rollup summary."""
-    nodes: dict[str, dict[str, Any]] = {}
-    for sp in spans:
-        node = sp.to_dict()
-        node["children"] = []
-        nodes[sp.span_id] = node
-
-    roots: list[dict[str, Any]] = []
-    for sp in spans:
-        node = nodes[sp.span_id]
-        parent_id = sp.parent_span_id
-        if parent_id and parent_id in nodes:
-            nodes[parent_id]["children"].append(node)
-        else:
-            roots.append(node)
-
-    def _sort_children(node: dict[str, Any]) -> None:
-        node["children"].sort(key=lambda c: c["start_time"])
-        for child in node["children"]:
-            _sort_children(child)
-
-    roots.sort(key=lambda r: r["start_time"])
-    for root in roots:
-        _sort_children(root)
-
-    root_span = roots[0] if roots else spans[0].to_dict()
-    incident_id = next(
-        (
-            str(sp.attributes["incident_id"])
-            for sp in spans
-            if sp.attributes.get("incident_id")
-        ),
-        None,
-    )
-    llm_spans = [sp for sp in spans if sp.kind == "llm"]
-    tool_spans = [sp for sp in spans if sp.kind == "tool"]
-    retrieval_spans = [sp for sp in spans if sp.kind == "retrieval"]
-    error_count = sum(1 for sp in spans if sp.status == "error")
-    total_tokens = sum(int(sp.attributes.get("llm.total_tokens") or 0) for sp in llm_spans)
-    input_tokens = sum(int(sp.attributes.get("llm.input_tokens") or 0) for sp in llm_spans)
-    output_tokens = sum(int(sp.attributes.get("llm.output_tokens") or 0) for sp in llm_spans)
-    reasoning_tokens = sum(int(sp.attributes.get("llm.reasoning_tokens") or 0) for sp in llm_spans)
-
-    start_iso = min(sp.start_time for sp in spans)
-    end_iso = max(sp.end_time for sp in spans)
-    duration_ms = root_span["duration_ms"]
-    if len(roots) > 1:
-        try:
-            wall_ms = (
-                datetime.fromisoformat(end_iso) - datetime.fromisoformat(start_iso)
-            ).total_seconds() * 1000.0
-            duration_ms = round(max(wall_ms, max(float(r["duration_ms"]) for r in roots)), 2)
-        except ValueError:
-            duration_ms = max(float(r["duration_ms"]) for r in roots)
-
-    summary = {
-        "trace_id": trace_id,
-        "root_name": root_span["name"],
-        "incident_id": incident_id,
-        "start_time": start_iso,
-        "end_time": end_iso,
-        "duration_ms": duration_ms,
-        "status": "error" if error_count > 0 else "ok",
-        "span_count": len(spans),
-        "llm_call_count": len(llm_spans),
-        "tool_call_count": len(tool_spans),
-        "retrieval_count": len(retrieval_spans),
-        "error_count": error_count,
-        "input_tokens": input_tokens,
-        "output_tokens": output_tokens,
-        "reasoning_tokens": reasoning_tokens,
-        "total_tokens": total_tokens,
-    }
-    return {"trace_id": trace_id, "summary": summary, "roots": roots}
 
 
 class OpenTelemetryBridge:
@@ -395,34 +376,9 @@ class OpenTelemetryBridge:
         except ImportError:
             self._otel_tracer = None
 
-    @property
-    def active(self) -> bool:
-        return self._otel_tracer is not None
-
-    @contextmanager
-    def start_span(self, name: str, attributes: dict[str, Any]) -> Iterator[Any]:
-        if self._otel_tracer is None:
-            yield None
-            return
-        with self._otel_tracer.start_as_current_span(name) as otel_span:
-            for k, v in attributes.items():
-                if isinstance(v, (str, bool, int, float)):
-                    otel_span.set_attribute(k, v)
-            yield otel_span
-
-    def start_detached_span(self, name: str, attributes: dict[str, Any]) -> Any:
+    def start_detached_span(self, name: str) -> Any:
         """Start an OTel span without attaching ContextVar tokens (safe for async generators)."""
-        if self._otel_tracer is None:
-            return None
-        otel_span = self._otel_tracer.start_span(name)
-        for k, v in attributes.items():
-            if isinstance(v, (str, bool, int, float)):
-                otel_span.set_attribute(k, v)
-        return otel_span
-
-    def end_detached_span(self, otel_span: Any) -> None:
-        if otel_span is not None:
-            otel_span.end()
+        return None if self._otel_tracer is None else self._otel_tracer.start_span(name)
 
     def finish_span(self, otel_span: Any, record: SpanRecord, exc: BaseException | None) -> None:
         if otel_span is None:
@@ -441,6 +397,7 @@ class OpenTelemetryBridge:
             otel_span.record_exception(exc)
             if self._status_code_error is not None:
                 otel_span.set_status(self._status_code_error, str(exc))
+        otel_span.end()
 
 
 class SpanHandle:
@@ -474,34 +431,29 @@ class SpanHandle:
         self._error_message: str | None = None
 
     def set_attribute(self, key: str, value: Any) -> None:
-        if not self.enabled:
-            return
-        if _is_sensitive_key(key):
-            self._attributes[key] = "[REDACTED]"
-        else:
-            self._attributes[key] = _sanitize_value(value)
+        if self.enabled:
+            self._attributes[key] = (
+                "[REDACTED]" if _is_sensitive_key(key) else _sanitize_value(value)
+            )
 
     def set_attributes(self, attributes: dict[str, Any]) -> None:
-        if not self.enabled:
-            return
-        for k, v in attributes.items():
-            self.set_attribute(str(k), v)
+        if self.enabled:
+            for k, v in attributes.items():
+                self.set_attribute(str(k), v)
 
     def set_content_attribute(self, key: str, value: Any) -> None:
-        """Record potentially verbose prompt/query/answer preview only when capture is enabled."""
         if self.enabled and self.capture_content:
             self.set_attribute(key, value)
 
     def add_event(self, name: str, attributes: dict[str, Any] | None = None) -> None:
-        if not self.enabled:
-            return
-        self._events.append(
-            SpanEvent(
-                name=name,
-                timestamp=datetime.now(UTC).isoformat(),
-                attributes=sanitize_attributes(attributes),
+        if self.enabled:
+            self._events.append(
+                SpanEvent(
+                    name=name,
+                    timestamp=datetime.now(UTC).isoformat(),
+                    attributes=sanitize_attributes(attributes),
+                )
             )
-        )
 
     def set_status(self, status: SpanStatus, error_message: str | None = None) -> None:
         if not self.enabled:
@@ -515,10 +467,14 @@ class SpanHandle:
             return
         self._status = "error"
         self._error_type = type(exc).__name__
-        self._error_message = _sanitize_value(str(exc))
-        self.add_event(
-            "exception",
-            {"exception.type": type(exc).__name__, "exception.message": str(exc)},
+        sanitized_msg = _sanitize_value(str(exc))
+        self._error_message = sanitized_msg
+        self._events.append(
+            SpanEvent(
+                name="exception",
+                timestamp=datetime.now(UTC).isoformat(),
+                attributes={"exception.type": self._error_type, "exception.message": sanitized_msg},
+            )
         )
 
     def finalize(self, *, start_iso: str, duration_ms: float) -> SpanRecord:
@@ -539,6 +495,105 @@ class SpanHandle:
         )
 
 
+class _SpanContext:
+    """Unified sync + async context manager for `Tracer.start_span` / `Tracer.astart_span`."""
+
+    def __init__(
+        self,
+        tracer: Tracer,
+        name: str,
+        *,
+        kind: SpanKind,
+        attributes: dict[str, Any] | None,
+        trace_id: str | None,
+    ) -> None:
+        self._tracer = tracer
+        self._name = name
+        self._kind: SpanKind = kind
+        self._attributes = attributes
+        self._trace_id = trace_id
+        self._handle: SpanHandle | None = None
+        self._t_tok: contextvars.Token[str | None] | None = None
+        self._s_tok: contextvars.Token[str | None] | None = None
+        self._start_iso = ""
+        self._started = 0.0
+        self._otel_span: Any = None
+
+    def __enter__(self) -> SpanHandle:
+        if not self._tracer.enabled:
+            self._handle = SpanHandle(
+                trace_id=_CURRENT_TRACE_ID.get(),
+                span_id="",
+                parent_span_id=None,
+                name=self._name,
+                kind=self._kind,
+                enabled=False,
+            )
+            return self._handle
+
+        parent_trace = _CURRENT_TRACE_ID.get()
+        parent_span = _CURRENT_SPAN_ID.get()
+        effective_trace = self._trace_id or parent_trace or uuid.uuid4().hex
+        span_id = uuid.uuid4().hex[:16]
+        self._t_tok = _CURRENT_TRACE_ID.set(effective_trace)
+        self._s_tok = _CURRENT_SPAN_ID.set(span_id)
+        self._start_iso = datetime.now(UTC).isoformat()
+        self._started = time.perf_counter()
+        self._handle = SpanHandle(
+            trace_id=effective_trace,
+            span_id=span_id,
+            parent_span_id=parent_span if effective_trace == parent_trace else None,
+            name=self._name,
+            kind=self._kind,
+            enabled=True,
+            capture_content=self._tracer.capture_content,
+            initial_attributes=self._attributes,
+        )
+        if self._tracer.otel_bridge is not None:
+            self._otel_span = self._tracer.otel_bridge.start_detached_span(self._name)
+        return self._handle
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: Any,
+    ) -> Literal[False]:
+        del tb
+        handle = self._handle
+        if handle is None or not handle.enabled:
+            return False
+        caught_exc: BaseException | None = None
+        if exc_type is GeneratorExit:
+            handle.add_event("generator_closed")
+        elif exc is not None:
+            caught_exc = exc
+            handle.record_exception(exc)
+
+        elapsed_ms = (time.perf_counter() - self._started) * 1000.0
+        record = handle.finalize(start_iso=self._start_iso, duration_ms=elapsed_ms)
+        if self._tracer.otel_bridge is not None:
+            try:
+                self._tracer.otel_bridge.finish_span(self._otel_span, record, caught_exc)
+            except Exception:  # pragma: no cover
+                pass
+        if self._s_tok is not None and self._t_tok is not None:
+            self._tracer._safe_reset_tokens(self._s_tok, self._t_tok)
+        self._tracer._emit(record)
+        return False
+
+    async def __aenter__(self) -> SpanHandle:
+        return self.__enter__()
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: Any,
+    ) -> Literal[False]:
+        return self.__exit__(exc_type, exc, tb)
+
+
 class Tracer:
     """Process-level structured span tracer supporting sync, async, JSONL & optional OTel."""
 
@@ -556,38 +611,6 @@ class Tracer:
         self.store = store if store is not None else InMemoryTraceStore()
         self._exporters: list[SpanExporter] = [self.store, *(exporters or [])]
         self.otel_bridge = OpenTelemetryBridge() if otel_enabled else None
-
-    def _begin(
-        self,
-        name: str,
-        *,
-        kind: SpanKind,
-        attributes: dict[str, Any] | None,
-        trace_id: str | None,
-    ) -> tuple[
-        SpanHandle,
-        contextvars.Token[str | None],
-        contextvars.Token[str | None],
-        str,
-        float,
-    ]:
-        parent_trace = _CURRENT_TRACE_ID.get()
-        parent_span = _CURRENT_SPAN_ID.get()
-        effective_trace = trace_id or parent_trace or uuid.uuid4().hex
-        span_id = uuid.uuid4().hex[:16]
-        t_tok = _CURRENT_TRACE_ID.set(effective_trace)
-        s_tok = _CURRENT_SPAN_ID.set(span_id)
-        handle = SpanHandle(
-            trace_id=effective_trace,
-            span_id=span_id,
-            parent_span_id=parent_span if effective_trace == parent_trace else None,
-            name=name,
-            kind=kind,
-            enabled=self.enabled,
-            capture_content=self.capture_content,
-            initial_attributes=attributes,
-        )
-        return handle, t_tok, s_tok, datetime.now(UTC).isoformat(), time.perf_counter()
 
     def _emit(self, record: SpanRecord) -> None:
         for exporter in self._exporters:
@@ -608,7 +631,6 @@ class Tracer:
             except ValueError:
                 continue
 
-    @contextmanager
     def start_span(
         self,
         name: str,
@@ -616,99 +638,10 @@ class Tracer:
         kind: SpanKind = "internal",
         attributes: dict[str, Any] | None = None,
         trace_id: str | None = None,
-    ) -> Iterator[SpanHandle]:
-        if not self.enabled:
-            noop = SpanHandle(
-                trace_id=_CURRENT_TRACE_ID.get(),
-                span_id="",
-                parent_span_id=None,
-                name=name,
-                kind=kind,
-                enabled=False,
-            )
-            yield noop
-            return
+    ) -> _SpanContext:
+        return _SpanContext(self, name, kind=kind, attributes=attributes, trace_id=trace_id)
 
-        handle, t_tok, s_tok, start_iso, started = self._begin(
-            name, kind=kind, attributes=attributes, trace_id=trace_id
-        )
-        caught_exc: BaseException | None = None
-        otel_span = (
-            self.otel_bridge.start_detached_span(name, handle._attributes)
-            if self.otel_bridge is not None
-            else None
-        )
-        try:
-            yield handle
-        except GeneratorExit:
-            handle.add_event("generator_closed")
-            raise
-        except BaseException as exc:
-            caught_exc = exc
-            handle.record_exception(exc)
-            raise
-        finally:
-            elapsed_ms = (time.perf_counter() - started) * 1000.0
-            record = handle.finalize(start_iso=start_iso, duration_ms=elapsed_ms)
-            if self.otel_bridge is not None:
-                try:
-                    self.otel_bridge.finish_span(otel_span, record, caught_exc)
-                    self.otel_bridge.end_detached_span(otel_span)
-                except Exception:  # pragma: no cover
-                    pass
-            self._safe_reset_tokens(s_tok, t_tok)
-            self._emit(record)
-
-    @asynccontextmanager
-    async def astart_span(
-        self,
-        name: str,
-        *,
-        kind: SpanKind = "internal",
-        attributes: dict[str, Any] | None = None,
-        trace_id: str | None = None,
-    ) -> AsyncIterator[SpanHandle]:
-        if not self.enabled:
-            noop = SpanHandle(
-                trace_id=_CURRENT_TRACE_ID.get(),
-                span_id="",
-                parent_span_id=None,
-                name=name,
-                kind=kind,
-                enabled=False,
-            )
-            yield noop
-            return
-
-        handle, t_tok, s_tok, start_iso, started = self._begin(
-            name, kind=kind, attributes=attributes, trace_id=trace_id
-        )
-        caught_exc: BaseException | None = None
-        otel_span = (
-            self.otel_bridge.start_detached_span(name, handle._attributes)
-            if self.otel_bridge is not None
-            else None
-        )
-        try:
-            yield handle
-        except GeneratorExit:
-            handle.add_event("generator_closed")
-            raise
-        except BaseException as exc:
-            caught_exc = exc
-            handle.record_exception(exc)
-            raise
-        finally:
-            elapsed_ms = (time.perf_counter() - started) * 1000.0
-            record = handle.finalize(start_iso=start_iso, duration_ms=elapsed_ms)
-            if self.otel_bridge is not None:
-                try:
-                    self.otel_bridge.finish_span(otel_span, record, caught_exc)
-                    self.otel_bridge.end_detached_span(otel_span)
-                except Exception:  # pragma: no cover
-                    pass
-            self._safe_reset_tokens(s_tok, t_tok)
-            self._emit(record)
+    astart_span = start_span
 
 
 _TRACER_LOCK = threading.RLock()

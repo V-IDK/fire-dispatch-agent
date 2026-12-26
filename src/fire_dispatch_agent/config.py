@@ -3,22 +3,34 @@
 from __future__ import annotations
 
 import os
+import threading
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
+from weakref import WeakValueDictionary
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: WeakValueDictionary[str, threading.RLock] = WeakValueDictionary()
+
+
+def lock_for_path(path: Path | None) -> threading.RLock:
+    """Return a shared re-entrant lock keyed by resolved file path (GC-safe via weak refs)."""
+    if path is None:
+        return threading.RLock()
+    key = str(path)
+    with _PATH_LOCKS_GUARD:
+        lock = _PATH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _PATH_LOCKS[key] = lock
+        return lock
+
 
 def detect_project_root() -> Path:
-    """Resolve the repository root containing `configs/` and `schemas/`.
-
-    Search order:
-    1. Explicit `FDA_PROJECT_ROOT` environment variable (supports non-editable installs).
-    2. Editable source tree parent containing `pyproject.toml` or `configs/`.
-    3. Current working directory or ancestors containing `pyproject.toml` or `configs/+schemas/`.
-    """
+    """Resolve the repository root containing `configs/` and `schemas/`."""
     env_root = os.environ.get("FDA_PROJECT_ROOT", "").strip()
     if env_root:
         return Path(env_root).expanduser().resolve()
@@ -44,67 +56,39 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    mode: Literal["offline", "live"] = Field(
-        default="offline",
-        description="Runtime mode: 'offline' replay or 'live' OpenAI-compatible API.",
-    )
+    mode: Literal["offline", "live"] = "offline"
 
     # OpenAI-compatible Chat Completions settings
-    llm_base_url: str = Field(default="https://api.openai.com/v1")
+    llm_base_url: str = "https://api.openai.com/v1"
     llm_api_key: str = Field(default="", repr=False)
-    llm_model: str = Field(default="gpt-4o-mini")
+    llm_model: str = "gpt-4o-mini"
     llm_temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     llm_timeout_seconds: float = Field(default=60.0, gt=0.0)
     llm_max_tokens: int = Field(default=4096, ge=1)
-    llm_reasoning_effort: Literal["", "low", "medium", "high", "max"] = Field(
-        default="",
-        description=(
-            "Optional OpenAI-compatible reasoning_effort hint for reasoning models "
-            "(e.g. 'low', 'medium', 'high', 'max'; empty omits the parameter)."
-        ),
-    )
+    llm_reasoning_effort: Literal["", "low", "medium", "high", "max"] = ""
     llm_max_retries: int = Field(default=2, ge=0, le=10)
     llm_retry_base_delay: float = Field(default=0.5, ge=0.0, le=30.0)
-    llm_json_mode: Literal["auto", "json_schema", "json_object", "none"] = Field(
-        default="auto",
-        description=(
-            "Structured JSON output strategy: 'auto' tries json_schema then falls back "
-            "to json_object -> none on provider 400/422 errors."
-        ),
-    )
+    llm_json_mode: Literal["auto", "json_schema", "json_object", "none"] = "auto"
     llm_json_repair_retries: int = Field(default=1, ge=0, le=5)
-    llm_ledger_path: Path | None = Field(
-        default=None,
-        description=(
-            "Optional JSONL file path for persisting CallLedger records "
-            "(e.g. ./runs/llm_ledger.jsonl). None keeps ledger in-memory."
-        ),
-    )
+    llm_ledger_path: Path | None = None
 
     # Optional OpenAI-compatible Embeddings settings (omitted -> local BM25/lexical hybrid)
-    embedding_base_url: str = Field(default="")
+    embedding_base_url: str = ""
     embedding_api_key: str = Field(default="", repr=False)
-    embedding_model: str = Field(default="")
+    embedding_model: str = ""
     embedding_batch_size: int = Field(default=16, ge=1, le=256)
-    embedding_cache_path: Path | None = Field(
-        default=None,
-        description=(
-            "Optional JSON file path for persisting card embeddings across restarts "
-            "(e.g. ./runs/embedding_cache.json)."
-        ),
-    )
+    embedding_cache_path: Path | None = None
 
     # Workspace & artifact paths
     project_root: Path = Field(default_factory=detect_project_root)
-    data_dir: Path = Field(default=Path("./data"))
-    configs_dir: Path = Field(default=Path("./configs"))
-    schemas_dir: Path = Field(default=Path("./schemas"))
-    runs_dir: Path = Field(default=Path("./runs"))
-    sandbox_db: Path = Field(default=Path("./runs/sandbox.sqlite3"))
+    data_dir: Path = Path("./data")
+    configs_dir: Path = Path("./configs")
+    schemas_dir: Path = Path("./schemas")
+    sandbox_db: Path = Path("./runs/sandbox.sqlite3")
 
     # Optional ASR settings
-    asr_backend: Literal["none", "faster-whisper"] = Field(default="none")
-    whisper_model: str = Field(default="small")
+    asr_backend: Literal["none", "faster-whisper"] = "none"
+    whisper_model: str = "small"
 
     # Downstream command agent guardrails
     max_sql_rows: int = Field(default=500, ge=1, le=10000)
@@ -115,82 +99,30 @@ class Settings(BaseSettings):
     group_chat_max_messages: int = Field(default=200, ge=1, le=1000)
 
     # Pi-inspired session tree compaction & oversized tool payload guardrails
-    context_compaction_enabled: bool = Field(
-        default=True,
-        description="Enable append-only session tree compaction (summary + recent tail).",
-    )
-    context_window_tokens: int = Field(default=32768, ge=1024, le=1000000)
-    context_compact_trigger_tokens: int = Field(
-        default=16000,
-        ge=200,
-        le=900000,
-        description="Estimated active-context token threshold triggering automatic compaction.",
-    )
-    context_keep_recent_turns: int = Field(
-        default=2,
-        ge=1,
-        le=20,
-        description="Minimum number of recent turns retained verbatim past firstKeptEntryId.",
-    )
-    context_keep_recent_tokens: int = Field(
-        default=6000,
-        ge=200,
-        le=200000,
-        description="Token budget for recent tail entries kept verbatim past firstKeptEntryId.",
-    )
-    tool_output_max_chars: int = Field(
-        default=6000,
-        ge=200,
-        le=200000,
-        description="Max chars of an active in-turn tool output sent to LLM (raw stays in DB).",
-    )
-    historical_tool_output_max_chars: int = Field(
-        default=1500,
-        ge=100,
-        le=50000,
-        description="Max chars of historical tool outputs projected from earlier kept turns.",
-    )
-    tool_args_max_chars: int = Field(
-        default=2000,
-        ge=100,
-        le=50000,
-        description="Max chars of historical assistant tool_call arguments projected to LLM.",
-    )
+    context_compaction_enabled: bool = True
+    context_compact_trigger_tokens: int = Field(default=16000, ge=200, le=900000)
+    context_keep_recent_turns: int = Field(default=2, ge=1, le=20)
+    context_keep_recent_tokens: int = Field(default=6000, ge=200, le=200000)
+    tool_output_max_chars: int = Field(default=6000, ge=200, le=200000)
+    historical_tool_output_max_chars: int = Field(default=1500, ge=100, le=50000)
+    tool_args_max_chars: int = Field(default=2000, ge=100, le=50000)
 
     # Cross-cutting observability & span tracing
-    trace_enabled: bool = Field(
-        default=True,
-        description="Enable in-process span tracing across intake, admission, RAG, LLM & tools.",
-    )
-    trace_path: Path | None = Field(
-        default=None,
-        description=(
-            "Optional JSONL file path for persisting finished spans (e.g. ./runs/traces.jsonl)."
-        ),
-    )
-    trace_otel_enabled: bool = Field(
-        default=False,
-        description="Bridge spans to OpenTelemetry if `fire-dispatch-agent[otel]` is installed.",
-    )
+    trace_enabled: bool = True
+    trace_path: Path | None = None
+    trace_otel_enabled: bool = False
     trace_max_traces: int = Field(default=200, ge=10, le=5000)
-    trace_capture_content: bool = Field(
-        default=False,
-        description="Capture truncated query/answer/prompt previews in span attributes.",
-    )
+    trace_capture_content: bool = False
 
     @field_validator("llm_ledger_path", "embedding_cache_path", "trace_path", mode="before")
     @classmethod
     def _empty_path_to_none(cls, value: Any) -> Any:
-        if isinstance(value, str) and not value.strip():
-            return None
-        return value
+        return None if isinstance(value, str) and not value.strip() else value
 
     @field_validator("llm_base_url", "embedding_base_url", mode="before")
     @classmethod
     def _strip_trailing_slash(cls, value: str | None) -> str:
-        if value is None:
-            return ""
-        return str(value).strip().rstrip("/")
+        return "" if value is None else str(value).strip().rstrip("/")
 
     @model_validator(mode="after")
     def _validate_live_endpoints(self) -> Settings:
@@ -217,9 +149,10 @@ class Settings(BaseSettings):
 
     def resolve_path(self, path: Path) -> Path:
         """Resolve a possibly relative path against `project_root`."""
-        if path.is_absolute():
-            return path
-        return (self.project_root / path).resolve()
+        return path if path.is_absolute() else (self.project_root / path).resolve()
+
+    def _opt_path(self, path: Path | None) -> Path | None:
+        return None if path is None else self.resolve_path(path)
 
     @property
     def resolved_data_dir(self) -> Path:
@@ -234,30 +167,20 @@ class Settings(BaseSettings):
         return self.resolve_path(self.schemas_dir)
 
     @property
-    def resolved_runs_dir(self) -> Path:
-        return self.resolve_path(self.runs_dir)
-
-    @property
     def resolved_sandbox_db(self) -> Path:
         return self.resolve_path(self.sandbox_db)
 
     @property
     def resolved_llm_ledger_path(self) -> Path | None:
-        if self.llm_ledger_path is None:
-            return None
-        return self.resolve_path(self.llm_ledger_path)
+        return self._opt_path(self.llm_ledger_path)
 
     @property
     def resolved_embedding_cache_path(self) -> Path | None:
-        if self.embedding_cache_path is None:
-            return None
-        return self.resolve_path(self.embedding_cache_path)
+        return self._opt_path(self.embedding_cache_path)
 
     @property
     def resolved_trace_path(self) -> Path | None:
-        if self.trace_path is None:
-            return None
-        return self.resolve_path(self.trace_path)
+        return self._opt_path(self.trace_path)
 
     @property
     def is_offline(self) -> bool:

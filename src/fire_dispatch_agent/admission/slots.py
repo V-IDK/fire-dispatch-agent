@@ -24,34 +24,16 @@ CASUALTY_OR_PERSON_COUNT_SLOTS = frozenset(
         "team_dead_count",
     }
 )
-
 CIVILIAN_CASUALTY_SLOTS = frozenset({"civilian_injured_count", "civilian_dead_count"})
 TEAM_CASUALTY_SLOTS = frozenset({"team_injured_count", "team_dead_count"})
 
-# Maps `initial_fields.1` upstream relations to their canonical 23-slot red-line rules so
-# anti-hallucination guards (`null != 0`, smoke != confirmed fire, type/bounds) cannot be
-# bypassed by `initial.*` relation names.
+# Maps `initial_fields.1` upstream relations to canonical 23-slot red-line rules.
 INITIAL_RELATION_SLOT_MAP: dict[str, str] = {
     "initial.trapped_count": "trapped_count",
     "initial.injured_count": "civilian_injured_count",
     "initial.location": "incident_address",
     "initial.incident": "event_type",
 }
-
-
-def resolve_slot_name(
-    relation: str,
-    *,
-    rules: Mapping[str, SlotRule] | None = None,
-) -> tuple[str | None, bool]:
-    """Resolve a candidate `relation` to `(canonical_slot, is_initial_alias)`."""
-    dictionary = rules if rules is not None else load_field_definitions()
-    if relation in dictionary:
-        return relation, False
-    mapped = INITIAL_RELATION_SLOT_MAP.get(relation)
-    if mapped and mapped in dictionary:
-        return mapped, True
-    return None, False
 
 _ZERO_EVIDENCE_RE = re.compile(
     r"(?:^|[^\d.])0(?![\d.])|零|没有(?:人|受伤|伤亡|被困|死亡)|无(?:人|伤亡|人员伤亡|被困|受伤|死亡)|没人",
@@ -72,14 +54,6 @@ class SlotRule:
     minimum: int | None
     maximum: int | None
     unit: str
-    definition: str
-    forbidden_inference: str
-    null_policy: str
-    criticality: str
-    report_section: str
-    normalization_policy: str
-    basis: str
-    version: str
 
 
 @lru_cache(maxsize=8)
@@ -105,16 +79,23 @@ def load_field_definitions(csv_path: Path | None = None) -> dict[str, SlotRule]:
                 minimum=int(row["minimum"]) if row["minimum"].strip() else None,
                 maximum=int(row["maximum"]) if row["maximum"].strip() else None,
                 unit=row["unit"].strip(),
-                definition=row["definition"].strip(),
-                forbidden_inference=row["forbidden_inference"].strip(),
-                null_policy=row["null_policy"].strip(),
-                criticality=row["criticality"].strip(),
-                report_section=row["report_section"].strip(),
-                normalization_policy=row["normalization_policy"].strip(),
-                basis=row["basis"].strip(),
-                version=row["version"].strip(),
             )
     return rules
+
+
+def resolve_slot_name(
+    relation: str,
+    *,
+    rules: Mapping[str, SlotRule] | None = None,
+) -> tuple[str | None, bool]:
+    """Resolve a candidate `relation` to `(canonical_slot, is_initial_alias)`."""
+    dictionary = rules if rules is not None else load_field_definitions()
+    if relation in dictionary:
+        return relation, False
+    mapped = INITIAL_RELATION_SLOT_MAP.get(relation)
+    if mapped and mapped in dictionary:
+        return mapped, True
+    return None, False
 
 
 def validate_slot_redlines(
@@ -141,13 +122,9 @@ def validate_slot_redlines(
     if not combined_quote and isinstance(raw_value, str):
         combined_quote = raw_value
 
-    # 1. Subject type compatibility (when subject_type is declared in the 23-slot taxonomy)
-    if (
-        check_subject_type
-        and subject_type
-        and subject_type in {s for r in dictionary.values() for s in r.subject_types}
-    ):
-        if subject_type not in rule.subject_types:
+    # 1. Subject type compatibility (when subject_type belongs to the 23-slot taxonomy)
+    if check_subject_type and subject_type and subject_type not in rule.subject_types:
+        if any(subject_type in r.subject_types for r in dictionary.values()):
             violations.append("slot_subject_type_mismatch")
 
     # 2. Explicit unknown must NEVER be coerced to a concrete value (especially 0)

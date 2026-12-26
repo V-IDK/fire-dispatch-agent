@@ -20,8 +20,6 @@ def seed_sandbox(
     sql_file = Path(seed_sql_path).resolve() if seed_sql_path is not None else DEFAULT_SEED_SQL
     if not sql_file.is_file():
         raise FileNotFoundError(f"Sandbox seed SQL not found: {sql_file}")
-    sql_script = sql_file.read_text(encoding="utf-8")
     with get_connection(target) as conn:
-        conn.executescript(sql_script)
-        conn.commit()
+        conn.executescript(sql_file.read_text(encoding="utf-8"))
     return target

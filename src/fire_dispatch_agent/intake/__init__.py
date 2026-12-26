@@ -10,7 +10,6 @@ from fire_dispatch_agent.intake.audio import (
 from fire_dispatch_agent.intake.pipeline import run_intake_pipeline
 from fire_dispatch_agent.intake.proposal import (
     ROWS_SCHEMA,
-    bind_registered_roles,
     compile_extract_rows,
     prepare_extraction_input,
     quarantine_observation_targets,
@@ -28,7 +27,6 @@ __all__ = [
     "SPEAKER_ROLES_SCHEMA",
     "WavMetadata",
     "align_speaker_id",
-    "bind_registered_roles",
     "compile_extract_rows",
     "infer_speaker_roles",
     "inspect_wav",

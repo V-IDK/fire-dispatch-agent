@@ -21,8 +21,28 @@ from fire_dispatch_agent.storage.repository import StorageRepository
 FIELD_SITUATION_TABLES = frozenset(
     {"field_updates", "incidents", "incident_views", "incident_reports"}
 )
-MODEL_CELL_MAX = 200
 VALID_CHART_TYPES = frozenset({"bar", "line", "pie"})
+_REPORT_SUMMARY_KEYS = (
+    "report_id",
+    "call_id",
+    "template_id",
+    "category_code",
+    "category_name",
+    "district",
+    "handoff_status",
+    "created_at",
+    "markdown",
+)
+_QUOTE_KEYS = (
+    "evidence_id",
+    "turn_id",
+    "turn_index",
+    "source_kind",
+    "start",
+    "end",
+    "quote",
+    "location_status",
+)
 
 
 @dataclass
@@ -49,25 +69,6 @@ class CommandSessionState:
             self.thinking_logs.append(message)
 
 
-def _to_cell(value: Any) -> str:
-    if value is None:
-        return ""
-    text = str(value).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
-    if len(text) > MODEL_CELL_MAX:
-        return f"{text[:MODEL_CELL_MAX]}…(全长{len(text)})"
-    return text
-
-
-def render_rows_as_markdown(columns: list[str], rows: list[dict[str, Any]]) -> str:
-    """Render SQL query rows into a compact Markdown table for LLM consumption."""
-    if not rows:
-        return "（本次查询返回 0 条记录）"
-    header = "| " + " | ".join(columns) + " |"
-    sep = "|" + "|".join("---" for _ in columns) + "|"
-    body = ["| " + " | ".join(_to_cell(row.get(col)) for col in columns) + " |" for row in rows]
-    return "\n".join([header, sep, *body])
-
-
 def _parse_number(val: Any) -> float | None:
     if type(val) is bool:
         return None
@@ -84,68 +85,78 @@ def _parse_number(val: Any) -> float | None:
     return None
 
 
+def _validate_single_chart(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    ctype = str(raw.get("type") or "").strip().lower()
+    title = str(raw.get("title") or "").strip()
+    categories = raw.get("categories")
+    series = raw.get("series")
+    if (
+        ctype not in VALID_CHART_TYPES
+        or not title
+        or not isinstance(categories, list)
+        or not categories
+        or not isinstance(series, list)
+        or not series
+        or (ctype == "pie" and len(categories) > 8)
+    ):
+        return None
+
+    clean_series: list[dict[str, Any]] = []
+    for s_item in series:
+        if not isinstance(s_item, dict):
+            return None
+        data = s_item.get("data")
+        if not isinstance(data, list) or len(data) != len(categories):
+            return None
+        parsed = [_parse_number(num) for num in data]
+        if any(v is None for v in parsed):
+            return None
+        clean_series.append(
+            {
+                "name": str(s_item.get("name") or "数值"),
+                "data": [v for v in parsed if v is not None],
+            }
+        )
+    return {
+        "type": ctype,
+        "title": title,
+        "categories": [str(c) for c in categories],
+        "series": clean_series,
+    }
+
+
 def validate_charts_payload(charts: Any) -> list[dict[str, Any]]:
     """Validate 1~3 structured chart definitions (`bar` / `line` / `pie`)."""
     if not isinstance(charts, list) or not charts:
         raise ValueError("charts must be a non-empty list")
-    valid: list[dict[str, Any]] = []
-    for raw in charts[:3]:
-        if not isinstance(raw, dict):
-            continue
-        ctype = str(raw.get("type") or "").strip().lower()
-        title = str(raw.get("title") or "").strip()
-        categories = raw.get("categories")
-        series = raw.get("series")
-        if (
-            ctype not in VALID_CHART_TYPES
-            or not title
-            or not isinstance(categories, list)
-            or not categories
-            or not isinstance(series, list)
-            or not series
-        ):
-            continue
-        if ctype == "pie" and len(categories) > 8:
-            continue
-        clean_series: list[dict[str, Any]] = []
-        ok = True
-        for s_item in series:
-            if not isinstance(s_item, dict):
-                ok = False
-                break
-            data = s_item.get("data")
-            if not isinstance(data, list) or len(data) != len(categories):
-                ok = False
-                break
-            parsed_nums: list[float] = []
-            for num in data:
-                val = _parse_number(num)
-                if val is None:
-                    ok = False
-                    break
-                parsed_nums.append(val)
-            if not ok:
-                break
-            clean_series.append(
-                {
-                    "name": str(s_item.get("name") or "数值"),
-                    "data": parsed_nums,
-                }
-            )
-        if ok and clean_series:
-            valid.append(
-                {
-                    "type": ctype,
-                    "title": title,
-                    "categories": [str(c) for c in categories],
-                    "series": clean_series,
-                }
-            )
+    valid = [c for raw in charts[:3] if (c := _validate_single_chart(raw)) is not None]
     if not valid:
         raise ValueError(
             "No valid charts supplied (need type in bar|line|pie and matching series lengths)"
         )
     return valid
+
+
+def _tool_spec(
+    name: str,
+    description: str,
+    properties: dict[str, Any],
+    required: list[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": properties,
+                "required": required or [],
+            },
+        },
+    }
 
 
 class CommandToolset:
@@ -158,16 +169,20 @@ class CommandToolset:
         scenario_registry: ScenarioRegistry,
         retriever: LocalHybridRetriever,
         session: CommandSessionState,
+        repo: StorageRepository | None = None,
         max_sql_rows: int = 500,
         group_max_messages: int = 200,
     ) -> None:
         self.db_path = Path(db_path).resolve()
-        self.repo = StorageRepository(self.db_path)
+        self.repo = repo or StorageRepository(self.db_path)
         self.scenario_registry = scenario_registry
         self.retriever = retriever
         self.session = session
         self.max_sql_rows = max_sql_rows
         self.group_max_messages = group_max_messages
+
+    def _resolve_incident_id(self, incident_id: str | None) -> str:
+        return (incident_id or self.session.incident_id or "").strip()
 
     # ------------------------------------------------------------------
     # Tool 1: Upstream Incident Context Bridge (`incident_id`, multi-call)
@@ -175,7 +190,7 @@ class CommandToolset:
 
     def get_upstream_incident_context(self, incident_id: str | None = None) -> dict[str, Any]:
         """Read ALL upstream calls' 3-col views, verbatim quotes, pending checks & reports."""
-        target_id = (incident_id or self.session.incident_id or "").strip()
+        target_id = self._resolve_incident_id(incident_id)
         with get_tracer().start_span(
             "tool.get_upstream_incident_context",
             kind="tool",
@@ -201,54 +216,42 @@ class CommandToolset:
             for rpt in reports:
                 reports_by_call.setdefault(rpt["call_id"], rpt)
 
-            current_facts: list[dict[str, Any]] = []
-            unresolved_facts: list[dict[str, Any]] = []
-            disputed_facts: list[dict[str, Any]] = []
-            pending_candidates: list[dict[str, Any]] = []
+            buckets: dict[str, list[dict[str, Any]]] = {
+                "current_facts": [],
+                "unresolved_facts": [],
+                "disputed_facts": [],
+                "pending_candidates": [],
+            }
             verbatim_quotes: list[dict[str, Any]] = []
             calls: list[dict[str, Any]] = []
             call_ids: list[str] = []
             unclosed_call_ids: list[str] = []
 
-            # Iterate chronologically (oldest -> newest) so multi-call evolution is preserved.
             for view_row in reversed(views):
-                call_id = view_row["call_id"]
-                updated_at = view_row["updated_at"]
-                view = view_row["view"]
+                call_id, updated_at, view = (
+                    view_row["call_id"],
+                    view_row["updated_at"],
+                    view_row["view"],
+                )
                 call_ids.append(call_id)
                 rpt_for_call = reports_by_call.get(call_id)
                 if rpt_for_call is None:
                     unclosed_call_ids.append(call_id)
 
-                for fact in view.get("current_facts", []):
-                    current_facts.append({**fact, "call_id": call_id, "recorded_at": updated_at})
-                for fact in view.get("unresolved_facts", []):
-                    unresolved_facts.append(
-                        {**fact, "call_id": call_id, "recorded_at": updated_at}
+                for bkey, dest in buckets.items():
+                    dest.extend(
+                        {**row, "call_id": call_id, "recorded_at": updated_at}
+                        for row in view.get(bkey, [])
                     )
-                for fact in view.get("disputed_facts", []):
-                    disputed_facts.append({**fact, "call_id": call_id, "recorded_at": updated_at})
-                for cand in view.get("pending_candidates", []):
-                    pending_candidates.append(
-                        {**cand, "call_id": call_id, "recorded_at": updated_at}
-                    )
-                for ev in view.get("evidence", []):
-                    if ev.get("location_status") != "located":
-                        continue
-                    verbatim_quotes.append(
-                        {
-                            "call_id": call_id,
-                            "recorded_at": updated_at,
-                            "evidence_id": ev.get("evidence_id"),
-                            "turn_id": ev.get("turn_id"),
-                            "turn_index": ev.get("turn_index"),
-                            "source_kind": ev.get("source_kind"),
-                            "start": ev.get("start"),
-                            "end": ev.get("end"),
-                            "quote": ev.get("quote"),
-                            "location_status": ev.get("location_status"),
-                        }
-                    )
+                verbatim_quotes.extend(
+                    {
+                        "call_id": call_id,
+                        "recorded_at": updated_at,
+                        **{k: ev.get(k) for k in _QUOTE_KEYS},
+                    }
+                    for ev in view.get("evidence", [])
+                    if ev.get("location_status") == "located"
+                )
                 calls.append(
                     {
                         "call_id": call_id,
@@ -264,27 +267,15 @@ class CommandToolset:
                     }
                 )
 
-            merged_checks: list[str] = []
-            for rpt in reports:
-                for chk in rpt.get("review_checks") or []:
-                    if chk not in merged_checks:
-                        merged_checks.append(chk)
-
-            latest_report = reports[0] if reports else None
-            initial_reports_list = [
-                {
-                    "report_id": rpt["report_id"],
-                    "call_id": rpt["call_id"],
-                    "template_id": rpt["template_id"],
-                    "category_code": rpt["category_code"],
-                    "category_name": rpt["category_name"],
-                    "district": rpt["district"],
-                    "handoff_status": rpt["handoff_status"],
-                    "created_at": rpt["created_at"],
-                    "markdown": rpt["markdown"],
-                }
-                for rpt in reports
-            ]
+            merged_checks = list(
+                dict.fromkeys(chk for rpt in reports for chk in (rpt.get("review_checks") or []))
+            )
+            initial_reports_list = [{k: rpt[k] for k in _REPORT_SUMMARY_KEYS} for rpt in reports]
+            latest_report = (
+                {k: v for k, v in initial_reports_list[0].items() if k != "created_at"}
+                if initial_reports_list
+                else None
+            )
 
             result = {
                 "success": True,
@@ -295,26 +286,10 @@ class CommandToolset:
                 "call_ids": call_ids,
                 "unclosed_call_ids": unclosed_call_ids,
                 "calls": calls,
-                "current_facts": current_facts,
-                "unresolved_facts": unresolved_facts,
-                "disputed_facts": disputed_facts,
-                "pending_candidates": pending_candidates,
+                **buckets,
                 "verbatim_quotes": verbatim_quotes,
                 "review_checks": merged_checks,
-                "initial_report": (
-                    {
-                        "report_id": latest_report["report_id"],
-                        "call_id": latest_report["call_id"],
-                        "template_id": latest_report["template_id"],
-                        "category_code": latest_report["category_code"],
-                        "category_name": latest_report["category_name"],
-                        "district": latest_report["district"],
-                        "handoff_status": latest_report["handoff_status"],
-                        "markdown": latest_report["markdown"],
-                    }
-                    if latest_report
-                    else None
-                ),
+                "initial_report": latest_report,
                 "initial_reports_count": len(reports),
                 "initial_reports": initial_reports_list,
             }
@@ -335,7 +310,7 @@ class CommandToolset:
 
     def get_incident_situation_timeline(self, incident_id: str | None = None) -> dict[str, Any]:
         """Fuse all caller calls, formal field updates & unretracted group chat on one timeline."""
-        target_id = (incident_id or self.session.incident_id or "").strip()
+        target_id = self._resolve_incident_id(incident_id)
         with get_tracer().start_span(
             "tool.get_incident_situation_timeline",
             kind="tool",
@@ -356,8 +331,7 @@ class CommandToolset:
                 "（全部来电通话 + 现场正式反馈 + 未撤回群消息）..."
             )
             res = self.repo.build_incident_timeline(
-                target_id,
-                max_group_messages=self.group_max_messages,
+                target_id, max_group_messages=self.group_max_messages
             )
             self.session.situation_timeline = res
             if self.session.group_messages_result is None and res.get("group_messages"):
@@ -393,7 +367,7 @@ class CommandToolset:
         result_name: str | None = None,
     ) -> dict[str, Any]:
         """Resolve `sqlId` template or dynamic SQL, enforce AST guard, and auto-fuse group chat."""
-        effective_incident = (incident_id or self.session.incident_id or "").strip() or None
+        effective_incident = self._resolve_incident_id(incident_id) or None
         raw_sql = (sql or "").strip()
         resolved_source = "dynamic_sql"
 
@@ -408,23 +382,19 @@ class CommandToolset:
         ) as span:
             if sql_id and sql_id.strip():
                 clean_id = sql_id.strip()
-                from_guide = self.session.guide_sqls.get(clean_id)
-                from_scenario = (
-                    None
-                    if from_guide is not None
-                    else self.scenario_registry.find_scenario_sql(
+                if (from_guide := self.session.guide_sqls.get(clean_id)) is not None:
+                    raw_sql, resolved_source = from_guide, f"guide:{clean_id}"
+                elif (
+                    from_scenario := self.scenario_registry.find_scenario_sql(
                         self.session.scenario_id, clean_id
                     )
-                )
-                if from_guide is not None:
-                    raw_sql = from_guide
-                    resolved_source = f"guide:{clean_id}"
-                elif from_scenario is not None:
-                    raw_sql = from_scenario
-                    resolved_source = f"scenario:{self.session.scenario_id}/{clean_id}"
+                ) is not None:
+                    raw_sql, resolved_source = (
+                        from_scenario,
+                        f"scenario:{self.session.scenario_id}/{clean_id}",
+                    )
                 elif not raw_sql:
-                    available = list(self.session.guide_sqls.keys())
-                    err = f"未找到 sqlId={clean_id}（当前可用: {available}）"
+                    err = f"未找到 sqlId={clean_id}（当前可用: {list(self.session.guide_sqls)}）"
                     span.set_status("error", err)
                     return {"success": False, "error": err}
 
@@ -444,31 +414,26 @@ class CommandToolset:
 
             try:
                 query_result = execute_readonly_sql(
-                    self.db_path,
-                    bound_sql,
-                    params=params,
-                    max_rows=self.max_sql_rows,
+                    self.db_path, bound_sql, params=params, max_rows=self.max_sql_rows
                 )
-            except UnsafeSQLError as exc:
-                self.session.add_thinking(f"查询「{name}」被拦截或执行失败：{exc}")
-                span.set_attribute("sql.blocked", True)
-                span.set_status("error", str(exc))
-                return {"success": False, "error": str(exc)}
             except Exception as exc:
                 self.session.add_thinking(f"查询「{name}」被拦截或执行失败：{exc}")
+                if isinstance(exc, UnsafeSQLError):
+                    span.set_attribute("sql.blocked", True)
                 span.set_status("error", str(exc))
                 return {"success": False, "error": str(exc)}
 
-            result_set = {
-                "name": name,
-                "sql_id": sql_id,
-                "source": resolved_source,
-                "columns": query_result.columns,
-                "record_count": query_result.row_count,
-                "truncated": query_result.truncated,
-                "results": query_result.rows,
-            }
-            self.session.result_sets.append(result_set)
+            self.session.result_sets.append(
+                {
+                    "name": name,
+                    "sql_id": sql_id,
+                    "source": resolved_source,
+                    "columns": query_result.columns,
+                    "record_count": query_result.row_count,
+                    "truncated": query_result.truncated,
+                    "results": query_result.rows,
+                }
+            )
             self.session.add_thinking(f"「{name}」成功获取 {query_result.row_count} 条记录。")
 
             response: dict[str, Any] = {
@@ -478,33 +443,37 @@ class CommandToolset:
                 "record_count": query_result.row_count,
                 "columns": query_result.columns,
                 "truncated": query_result.truncated,
-                "data": render_rows_as_markdown(query_result.columns, query_result.rows),
                 "rows": query_result.rows,
             }
 
             auto_fused = False
-            # Symmetric auto-fusion when SQL reads field-situation tables for active incident_id
             if effective_incident and any(
                 t in FIELD_SITUATION_TABLES for t in query_result.referenced_tables
             ):
-                if self.session.group_messages_result is None:
-                    auto_fused = True
-                    group_res = self.query_group_messages(effective_incident)
-                    response["group_messages"] = group_res
-                if self.session.upstream_context is None:
-                    auto_fused = True
-                    upstream_res = self.get_upstream_incident_context(effective_incident)
-                    response["upstream_context"] = upstream_res
+                had_group = self.session.group_messages_result is not None
                 if self.session.situation_timeline is None:
                     auto_fused = True
                     tl_res = self.get_incident_situation_timeline(effective_incident)
                     response["situation_timeline"] = {
-                        "has_on_site_feedback": tl_res["has_on_site_feedback"],
-                        "source_counts": tl_res["source_counts"],
-                        "latest_by_source": tl_res["latest_by_source"],
-                        "latest_overall": tl_res["latest_overall"],
-                        "timeline": tl_res["timeline"],
+                        k: tl_res[k]
+                        for k in (
+                            "has_on_site_feedback",
+                            "source_counts",
+                            "latest_by_source",
+                            "latest_overall",
+                            "timeline",
+                        )
                     }
+                    if not had_group and self.session.group_messages_result is not None:
+                        response["group_messages"] = self.session.group_messages_result
+                if self.session.group_messages_result is None:
+                    auto_fused = True
+                    response["group_messages"] = self.query_group_messages(effective_incident)
+                if self.session.upstream_context is None:
+                    auto_fused = True
+                    response["upstream_context"] = self.get_upstream_incident_context(
+                        effective_incident
+                    )
                 if auto_fused:
                     response["group_message_note"] = (
                         "本次查询涉及现场态势表，系统已自动融合当前警情的上游全部接警通话视图"
@@ -529,7 +498,7 @@ class CommandToolset:
     # ------------------------------------------------------------------
 
     def query_group_messages(self, incident_id: str | None = None) -> dict[str, Any]:
-        target_id = (incident_id or self.session.incident_id or "").strip()
+        target_id = self._resolve_incident_id(incident_id)
         with get_tracer().start_span(
             "tool.query_group_messages",
             kind="tool",
@@ -546,10 +515,7 @@ class CommandToolset:
                 return self.session.group_messages_result
 
             self.session.add_thinking(f"正在查询警情 {target_id} 关联的未撤回群消息...")
-            res = self.repo.query_group_messages(
-                target_id,
-                max_messages=self.group_max_messages,
-            )
+            res = self.repo.query_group_messages(target_id, max_messages=self.group_max_messages)
             self.session.group_messages_result = res
             self.session.add_thinking(
                 f"群消息查询完成（状态 {res['status']}，共 {res['message_count']} 条，"
@@ -575,8 +541,7 @@ class CommandToolset:
             if not clean_query:
                 span.set_status("error", "query 不能为空")
                 return {"success": False, "error": "query 不能为空"}
-            cached = self.session.kb_cache.get(clean_query)
-            if cached is not None:
+            if (cached := self.session.kb_cache.get(clean_query)) is not None:
                 span.set_attribute("kb.cache_hit", True)
                 self.session.kb_result = cached
                 return cached
@@ -584,12 +549,7 @@ class CommandToolset:
             res = self.retriever.retrieve_dual_intent(clean_query)
             self.session.kb_cache[clean_query] = res
             self.session.kb_result = res
-            span.set_attributes(
-                {
-                    "kb.intent": res.get("intent"),
-                    "kb.success": res.get("success"),
-                }
-            )
+            span.set_attributes({"kb.intent": res.get("intent"), "kb.success": res.get("success")})
             return res
 
     # ------------------------------------------------------------------
@@ -600,9 +560,7 @@ class CommandToolset:
         with get_tracer().start_span("tool.get_table_schema", kind="tool") as span:
             names: list[str] | None = None
             if isinstance(table_names, str) and table_names.strip():
-                names = [
-                    t.strip() for t in table_names.replace("，", ",").split(",") if t.strip()
-                ]
+                names = [t.strip() for t in table_names.replace("，", ",").split(",") if t.strip()]
             elif isinstance(table_names, list):
                 names = [str(t).strip() for t in table_names if str(t).strip()]
             schema = inspect_readonly_schema(self.db_path, names)
@@ -624,14 +582,9 @@ class CommandToolset:
             self.session.charts = validated
             type_names = {"bar": "柱状图", "line": "折线图", "pie": "饼图"}
             labels = "、".join(dict.fromkeys(type_names[c["type"]] for c in validated))
-            self.session.add_thinking(
-                f"已生成结构化图表（{labels}，共 {len(validated)} 个）。"
-            )
+            self.session.add_thinking(f"已生成结构化图表（{labels}，共 {len(validated)} 个）。")
             span.set_attributes(
-                {
-                    "charts.count": len(validated),
-                    "charts.types": [c["type"] for c in validated],
-                }
+                {"charts.count": len(validated), "charts.types": [c["type"] for c in validated]}
             )
             return {"success": True, "chart_count": len(validated), "charts": validated}
 
@@ -640,141 +593,74 @@ class CommandToolset:
     # ------------------------------------------------------------------
 
     def tool_definitions(self) -> list[dict[str, Any]]:
+        inc_prop = {"incident_id": {"type": "string"}}
+        chart_item = {
+            "type": "object",
+            "properties": {
+                "type": {"type": "string", "enum": ["bar", "line", "pie"]},
+                "title": {"type": "string"},
+                "categories": {"type": "array", "items": {"type": "string"}},
+                "series": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string"},
+                            "data": {"type": "array", "items": {"type": "number"}},
+                        },
+                        "required": ["name", "data"],
+                    },
+                },
+            },
+            "required": ["type", "title", "categories", "series"],
+        }
         return [
-            {
-                "type": "function",
-                "function": {
-                    "name": "get_upstream_incident_context",
-                    "description": (
-                        "读取指定警情(incident_id)全部报警通话（多通 call_id 聚合，含未封板通话）"
-                        "的上游3栏准入视图、逐字原话证据、《重点待核》清单及T001/T005初报底稿。"
-                    ),
-                    "parameters": {
-                        "type": "object",
-                        "properties": {"incident_id": {"type": "string"}},
-                        "required": [],
-                    },
+            _tool_spec(
+                "get_upstream_incident_context",
+                "读取指定警情(incident_id)全部报警通话（多通 call_id 聚合，含未封板通话）的"
+                "上游3栏准入视图、逐字原话证据、《重点待核》清单及T001/T005初报底稿。",
+                inc_prop,
+            ),
+            _tool_spec(
+                "get_incident_situation_timeline",
+                "按统一 UTC 时间线融合指定警情(incident_id)的三路现场情报："
+                "全部上游来电通话视图（caller_unverified）、消防员正式现场反馈"
+                "（field_confirmed）与未撤回群消息（group_live），并标注各信源最新动态"
+                "与时间线最新事件。",
+                inc_prop,
+            ),
+            _tool_spec(
+                "execute_sql",
+                "优先通过 sql_id 执行只读 SQL 模板（或 AST 强校验的只读 SELECT/WITH），"
+                "涉及现场态势表时自动融合上游来电视图、现场正式反馈与未撤回群消息时间线。",
+                {
+                    "sql_id": {"type": "string"},
+                    "sql": {"type": "string"},
+                    "incident_id": {"type": "string"},
+                    "result_name": {"type": "string"},
                 },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "get_incident_situation_timeline",
-                    "description": (
-                        "按统一 UTC 时间线融合指定警情(incident_id)的三路现场情报："
-                        "全部上游来电通话视图（caller_unverified）、消防员正式现场反馈（field_confirmed）"
-                        "与未撤回群消息（group_live），并标注各信源最新动态与时间线最新事件。"
-                    ),
-                    "parameters": {
-                        "type": "object",
-                        "properties": {"incident_id": {"type": "string"}},
-                        "required": [],
-                    },
-                },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "execute_sql",
-                    "description": (
-                        "优先通过 sql_id 执行只读 SQL 模板（或 AST 强校验的只读 SELECT/WITH），"
-                        "涉及现场态势表时自动融合上游来电视图、现场正式反馈与未撤回群消息时间线。"
-                    ),
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "sql_id": {"type": "string"},
-                            "sql": {"type": "string"},
-                            "incident_id": {"type": "string"},
-                            "result_name": {"type": "string"},
-                        },
-                        "required": [],
-                    },
-                },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "query_group_messages",
-                    "description": "查询当前警情关联的未撤回群消息及媒体附件元数据。",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {"incident_id": {"type": "string"}},
-                        "required": [],
-                    },
-                },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "retrieve_knowledge",
-                    "description": (
-                        "检索本地混合知识库（SOP预案规范与数据库表字典），"
-                        "返回 intent=DOC_QA/DATA_QUERY/BOTH。"
-                    ),
-                    "parameters": {
-                        "type": "object",
-                        "properties": {"query": {"type": "string"}},
-                        "required": ["query"],
-                    },
-                },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "get_table_schema",
-                    "description": "查看只读 SQLite 沙盒的表清单或指定表字段结构。",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {"table_names": {"type": "string"}},
-                        "required": [],
-                    },
-                },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "submit_charts",
-                    "description": (
-                        "提交 1~3 个结构化图表（bar/line/pie），数值必须来自真实查询结果。"
-                    ),
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "charts": {
-                                "type": "array",
-                                "items": {
-                                    "type": "object",
-                                    "properties": {
-                                        "type": {"type": "string", "enum": ["bar", "line", "pie"]},
-                                        "title": {"type": "string"},
-                                        "categories": {
-                                            "type": "array",
-                                            "items": {"type": "string"},
-                                        },
-                                        "series": {
-                                            "type": "array",
-                                            "items": {
-                                                "type": "object",
-                                                "properties": {
-                                                    "name": {"type": "string"},
-                                                    "data": {
-                                                        "type": "array",
-                                                        "items": {"type": "number"},
-                                                    },
-                                                },
-                                                "required": ["name", "data"],
-                                            },
-                                        },
-                                    },
-                                    "required": ["type", "title", "categories", "series"],
-                                },
-                            }
-                        },
-                        "required": ["charts"],
-                    },
-                },
-            },
+            ),
+            _tool_spec(
+                "query_group_messages", "查询当前警情关联的未撤回群消息及媒体附件元数据。", inc_prop
+            ),
+            _tool_spec(
+                "retrieve_knowledge",
+                "检索本地混合知识库（SOP预案规范与数据库表字典），"
+                "返回 intent=DOC_QA/DATA_QUERY/BOTH。",
+                {"query": {"type": "string"}},
+                required=["query"],
+            ),
+            _tool_spec(
+                "get_table_schema",
+                "查看只读 SQLite 沙盒的表清单或指定表字段结构。",
+                {"table_names": {"type": "string"}},
+            ),
+            _tool_spec(
+                "submit_charts",
+                "提交 1~3 个结构化图表（bar/line/pie），数值必须来自真实查询结果。",
+                {"charts": {"type": "array", "items": chart_item}},
+                required=["charts"],
+            ),
         ]
 
     def dispatch(self, name: str, arguments: dict[str, Any]) -> str:
@@ -789,25 +675,28 @@ class CommandToolset:
                 },
                 ensure_ascii=False,
             )
-        if name == "get_upstream_incident_context":
-            out = self.get_upstream_incident_context(arguments.get("incident_id"))
-        elif name == "get_incident_situation_timeline":
-            out = self.get_incident_situation_timeline(arguments.get("incident_id"))
-        elif name == "execute_sql":
-            out = self.execute_sql(
-                sql_id=arguments.get("sql_id"),
-                sql=arguments.get("sql"),
-                incident_id=arguments.get("incident_id"),
-                result_name=arguments.get("result_name"),
-            )
-        elif name == "query_group_messages":
-            out = self.query_group_messages(arguments.get("incident_id"))
-        elif name == "retrieve_knowledge":
-            out = self.retrieve_knowledge(str(arguments.get("query") or ""))
-        elif name == "get_table_schema":
-            out = self.get_table_schema(arguments.get("table_names"))
-        elif name == "submit_charts":
-            out = self.submit_charts(arguments.get("charts") or [])
-        else:
-            out = {"success": False, "error": f"Unknown tool: {name}"}
+        handlers = {
+            "get_upstream_incident_context": lambda a: self.get_upstream_incident_context(
+                a.get("incident_id")
+            ),
+            "get_incident_situation_timeline": lambda a: self.get_incident_situation_timeline(
+                a.get("incident_id")
+            ),
+            "execute_sql": lambda a: self.execute_sql(
+                sql_id=a.get("sql_id"),
+                sql=a.get("sql"),
+                incident_id=a.get("incident_id"),
+                result_name=a.get("result_name"),
+            ),
+            "query_group_messages": lambda a: self.query_group_messages(a.get("incident_id")),
+            "retrieve_knowledge": lambda a: self.retrieve_knowledge(str(a.get("query") or "")),
+            "get_table_schema": lambda a: self.get_table_schema(a.get("table_names")),
+            "submit_charts": lambda a: self.submit_charts(a.get("charts") or []),
+        }
+        handler = handlers.get(name)
+        out = (
+            handler(arguments)
+            if handler is not None
+            else {"success": False, "error": f"Unknown tool: {name}"}
+        )
         return json.dumps(out, ensure_ascii=False)

@@ -1,12 +1,13 @@
 """Zero-Dify end-to-end upstream intake pipeline orchestrator.
 
 Executes:
-1. Optional same-cluster speaker-role adjudication (`intake/speaker_roles.py`)
-2. Multi-segment append-only prefix consistency verification (`storage/pipeline_checkpoints`)
-3. Local hybrid RAG knowledge planning, retrieval, and `rule_id` deduplication (`knowledge/`)
-4. Knowledge-augmented `extract_rows.1` proposal generation & compilation (`intake/proposal.py`)
-5. Whole-turn ID compression (`extraction_proposal.2`) -> Admission engine (`admission/engine.py`)
-6. Optional sealing (`close=True`, `cutoff_id == 'end'`) -> Verified `T001`/`T005` report
+1. A_v2 `task_input` entry contract validation
+2. Optional same-cluster speaker-role adjudication (`intake/speaker_roles.py`)
+3. Multi-segment append-only prefix consistency verification (`storage/pipeline_checkpoints`)
+4. Local hybrid RAG knowledge planning, retrieval, and `rule_id` deduplication (`knowledge/`)
+5. Knowledge-augmented `extract_rows.1` single-pass proposal compilation (`intake/proposal.py`)
+6. Deterministic admission (`admission/engine.py`) -> append-only SQLite ledger + 3-col view
+7. Optional sealing (`close=True`, `cutoff_id == 'end'`) -> Verified `T001`/`T005` report
 """
 
 from __future__ import annotations
@@ -18,10 +19,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from fire_dispatch_agent.admission.contracts import assert_valid, canonical_hash
+from fire_dispatch_agent.admission.contracts import assert_valid
 from fire_dispatch_agent.admission.engine import admit_proposal
 from fire_dispatch_agent.admission.errors import AdmissionError, ContractValidationError
-from fire_dispatch_agent.admission.evidence import use_turn_ids
 from fire_dispatch_agent.config import Settings, get_settings
 from fire_dispatch_agent.intake.proposal import (
     EXTRACTION_SYSTEM_PROMPT,
@@ -30,6 +30,7 @@ from fire_dispatch_agent.intake.proposal import (
     prepare_extraction_input,
 )
 from fire_dispatch_agent.intake.speaker_roles import infer_speaker_roles
+from fire_dispatch_agent.json_utils import canonical_hash
 from fire_dispatch_agent.knowledge.retriever import (
     UPSTREAM_ROLES,
     LocalHybridRetriever,
@@ -133,29 +134,24 @@ def run_intake_pipeline(
         repo = StorageRepository(target_db)
 
         working_task = deepcopy(task_input)
-        case = working_task.get("case")
-        turns = working_task.get("turns")
-        if not isinstance(case, dict) or not case.get("call_id") or not case.get("incident_id"):
-            raise AdmissionError(
-                "task_input.case must include incident_id and call_id", code="invalid_input"
-            )
-        if not isinstance(turns, list) or not turns:
-            raise AdmissionError("task_input.turns must be a non-empty list", code="invalid_input")
-        if case.get("cutoff_turn") != turns[-1].get("turn_index"):
-            raise AdmissionError(
-                f"case.cutoff_turn ({case.get('cutoff_turn')}) != last turn_index "
-                f"({turns[-1].get('turn_index')})",
-                code="cutoff_mismatch",
-            )
-        if close and case.get("cutoff_id") != "end":
-            raise AdmissionError(
-                "Sealing (close=True) requires case.cutoff_id == 'end'",
-                code="close_requires_end",
-            )
         try:
             assert_valid(working_task, project_root=cfg.project_root)
         except ContractValidationError as exc:
             raise AdmissionError(str(exc), code="invalid_input") from exc
+
+        case = working_task["case"]
+        turns = working_task["turns"]
+        if case["cutoff_turn"] != turns[-1]["turn_index"]:
+            raise AdmissionError(
+                f"case.cutoff_turn ({case['cutoff_turn']}) != last turn_index "
+                f"({turns[-1]['turn_index']})",
+                code="cutoff_mismatch",
+            )
+        if close and case["cutoff_id"] != "end":
+            raise AdmissionError(
+                "Sealing (close=True) requires case.cutoff_id == 'end'",
+                code="close_requires_end",
+            )
 
         tracer = get_tracer()
         with tracer.start_span(
@@ -224,7 +220,7 @@ def run_intake_pipeline(
                 )
                 knowledge_json = kb.execute_plan(knowledge_plan, top_k=5)
 
-            # Step 4: Knowledge-augmented open proposal extraction & compilation
+            # Step 4: Knowledge-augmented open proposal extraction & single-pass compilation
             with tracer.start_span("intake.proposal_extraction", kind="internal") as prop_span:
                 model_view, compile_context = prepare_extraction_input(
                     working_task, knowledge_json
@@ -233,34 +229,34 @@ def run_intake_pipeline(
                     {"role": "system", "content": EXTRACTION_SYSTEM_PROMPT},
                     {"role": "user", "content": json.dumps(model_view, ensure_ascii=False)},
                 ]
-                compiled_holder: dict[str, Any] = {}
+                compiled: list[tuple[dict[str, Any], dict[str, Any]]] = []
 
-                def _validate_and_compile(payload: Any) -> None:
-                    compiled_holder["result"] = compile_extract_rows(payload, compile_context)
+                def _compile_once(payload: Any) -> None:
+                    compiled[:] = [
+                        compile_extract_rows(payload, compile_context, validate_schema=False)
+                    ]
 
                 rows_payload = client.complete_json(
                     extract_messages,
                     stage="extraction",
                     json_schema=ROWS_SCHEMA,
                     metadata={"call_id": call_id, "incident_id": incident_id},
-                    post_validator=_validate_and_compile,
+                    post_validator=_compile_once,
                 )
-                if "result" in compiled_holder:
-                    proposal_v1, transport_audit = compiled_holder["result"]
-                else:
-                    proposal_v1, transport_audit = compile_extract_rows(
-                        rows_payload, compile_context
-                    )
-                proposal_v2 = use_turn_ids(proposal_v1, working_task)
+                proposal, transport_audit = (
+                    compiled[0]
+                    if compiled
+                    else compile_extract_rows(rows_payload, compile_context, validate_schema=False)
+                )
                 prop_span.set_attributes(
                     {
-                        "proposal.status": proposal_v1.get("status"),
-                        "proposal.operation_count": len(proposal_v2.get("operations", [])),
-                        "proposal.candidate_count": len(proposal_v2.get("candidates", [])),
+                        "proposal.status": proposal.get("status"),
+                        "proposal.operation_count": len(proposal.get("operations", [])),
+                        "proposal.candidate_count": len(proposal.get("candidates", [])),
                     }
                 )
 
-            # Step 5: Deterministic admission -> SQLite append-only ledger + replay + 3-col view
+            # Step 5: Deterministic admission -> SQLite append-only ledger + 3-col view
             with tracer.start_span(
                 "admission.admit_proposal",
                 kind="internal",
@@ -268,10 +264,12 @@ def run_intake_pipeline(
             ) as adm_span:
                 admission_result = admit_proposal(
                     task_input=working_task,
-                    proposal=proposal_v2,
+                    proposal=proposal,
                     knowledge=knowledge_json,
                     db_path=target_db,
                     batch_id=effective_run_id,
+                    repo=repo,
+                    sync_incident=not close,
                 )
                 view = admission_result["view"]
                 execution = admission_result["execution"]
@@ -296,7 +294,7 @@ def run_intake_pipeline(
                 ) as rep_span:
                     needs_review = (
                         execution["status"] in {"partial", "pending"}
-                        or proposal_v1.get("status") == "needs_review"
+                        or proposal.get("status") == "needs_review"
                         or any(
                             view.get(key)
                             for key in (
@@ -315,38 +313,33 @@ def run_intake_pipeline(
                         task_input=working_task,
                         llm_client=client,
                         db_path=target_db,
+                        repo=repo,
                         call_label=call_label or call_id,
                         handoff_status=handoff_status,
                     )
-                    resolved_template_id = report_result.get("template_id") or (
-                        report_result.get("routing") or {}
-                    ).get("template_id")
                     rep_span.set_attributes(
                         {
                             "report.handoff_status": handoff_status,
-                            "report.template_id": resolved_template_id,
-                            "report.review_check_count": len(
-                                report_result.get("review_checks", [])
-                            ),
+                            "report.template_id": report_result["template_id"],
+                            "report.review_check_count": len(report_result["review_checks"]),
                         }
                     )
 
-            new_checkpoint = {
-                "call_id": call_id,
-                "incident_id": incident_id,
-                "last_prefix": current_prefix,
-                "last_cutoff": case["cutoff_turn"],
-                "last_run_id": effective_run_id,
-                "last_status": execution["status"],
-                "handoff_status": handoff_status,
-                "input_fingerprint": canonical_hash(current_prefix),
-                "closed": bool(close),
-                "updated_at": datetime.now(UTC).isoformat(),
-            }
             repo.save_pipeline_checkpoint(
                 call_id=call_id,
                 incident_id=incident_id,
-                checkpoint=new_checkpoint,
+                checkpoint={
+                    "call_id": call_id,
+                    "incident_id": incident_id,
+                    "last_prefix": current_prefix,
+                    "last_cutoff": case["cutoff_turn"],
+                    "last_run_id": effective_run_id,
+                    "last_status": execution["status"],
+                    "handoff_status": handoff_status,
+                    "input_fingerprint": canonical_hash(current_prefix),
+                    "closed": bool(close),
+                    "updated_at": datetime.now(UTC).isoformat(),
+                },
             )
 
             root_span.set_attributes(
@@ -365,7 +358,7 @@ def run_intake_pipeline(
                 "task_input": working_task,
                 "role_audit": role_audit,
                 "knowledge": knowledge_json,
-                "proposal": proposal_v2,
+                "proposal": proposal,
                 "transport_audit": transport_audit,
                 "admission": admission_result,
                 "view": view,
