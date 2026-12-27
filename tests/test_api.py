@@ -332,3 +332,64 @@ def test_api_isolates_traces_across_apps_and_closes_llm_client_on_lifespan(
 
     assert closed_flags["close"] is True
     assert closed_flags["aclose"] is True
+
+
+def test_api_incidents_list_fixtures_media_and_spa_static_hosting(tmp_path: Path) -> None:
+    db_path = tmp_path / "spa_test.sqlite3"
+    fake_dist = tmp_path / "web_dist"
+    (fake_dist / "assets").mkdir(parents=True)
+    (fake_dist / "index.html").write_text(
+        "<!doctype html><html><body><div id='root'>FDA_SPA</div></body></html>",
+        encoding="utf-8",
+    )
+    (fake_dist / "assets" / "app.js").write_text("console.log('ok');", encoding="utf-8")
+
+    settings = Settings(_env_file=None, mode="offline", sandbox_db=db_path)
+    app = create_app(
+        settings=settings, db_path=db_path, auto_seed=True, web_dist_dir=fake_dist
+    )
+    client = TestClient(app)
+
+    # 1. Extended /health reports capabilities and web_ui_built=True
+    health = client.get("/health").json()
+    assert health["web_ui_built"] is True
+    assert health["llm_model"] == "offline-replay-v1"
+
+    # 2. GET /api/incidents lists synthetic sandbox incidents with summary counts
+    inc_res = client.get("/api/incidents")
+    assert inc_res.status_code == 200
+    inc_body = inc_res.json()
+    assert inc_body["count"] >= 6
+    inc1 = next(i for i in inc_body["incidents"] if i["incident_id"] == "INC_SYN_2026_0001")
+    assert inc1["dispatched_unit_count"] == 3
+    assert inc1["group_message_count"] == 3  # excludes withdrawn message
+
+    # 3. GET /api/fixtures & GET /api/fixtures/{name} with path traversal protection
+    fix_list = client.get("/api/fixtures").json()
+    assert fix_list["count"] >= 4
+    fix_detail = client.get("/api/fixtures/call_fire_residential.json")
+    assert fix_detail.status_code == 200
+    task_input = fix_detail.json()["task_input"]
+    assert task_input["case"]["incident_id"] == "INC_SYN_2026_0001"
+    assert client.get("/api/fixtures/..%2F..%2Fpyproject.toml").status_code in (400, 404)
+
+    # 4. POST /api/intake returns view + adjudicated task_input for char-level highlighting
+    intake = client.post("/api/intake", json={"task_input": task_input, "close": True}).json()
+    assert intake["view"] is not None
+    assert len(intake["view"]["evidence"]) >= 3
+    assert intake["task_input"] is not None
+    assert intake["task_input"]["turns"][1]["role"] == "caller"
+
+    # 5. GET /media/{media_id} renders synthetic SVG preview & 404s unknown media
+    media = client.get("/media/MED_SYN_0001")
+    assert media.status_code == 200
+    assert "image/svg+xml" in media.headers["content-type"]
+    assert "5楼电缆井热成像测温.jpg" in media.text
+    assert client.get("/media/MED_UNKNOWN_999").status_code == 404
+
+    # 6. SPA static hosting serves index.html, assets, and preserves 404 on unknown /api/*
+    assert "FDA_SPA" in client.get("/").text
+    assert "FDA_SPA" in client.get("/intake").text
+    assert "console.log('ok')" in client.get("/assets/app.js").text
+    assert client.get("/api/does-not-exist").status_code == 404
+

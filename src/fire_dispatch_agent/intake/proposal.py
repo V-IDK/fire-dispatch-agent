@@ -281,6 +281,10 @@ EXTRACTION_SYSTEM_PROMPT = (
     "（避免晚于引用它的操作）。\n"
     "2. 仅 CORRECT / UPDATE_EVENT_STATE 的替换 claim 须将 subject_key、relation、scope 设为 null，"
     "且 target_claim_keys 只能引用前面已通过 ADD/CORRECT/UPDATE_EVENT_STATE 产生的 claim.key。\n"
+    "   - ADD 的 operation.evidence_turn_ids 必须为空数组 []；\n"
+    "   - CORRECT / UPDATE_EVENT_STATE / CONFIRM / RETRACT / LINK_CONFLICT 的 "
+    "operation.evidence_turn_ids 必须填写触发该操作的最新轮次 turn_id（其 turn_index 不得早于 "
+    "claim.evidence_turn_ids 及 target_claim_keys 的所有证据轮次，严禁填早期被更正的旧轮次）。\n"
     "3. context_required 默认填 false；仅当某条简短回答脱离上文问句无法独立理解时才填 true，"
     "且此时 evidence_turn_ids 必须同时包含问句与答句至少 2 个不同 turn_id。\n"
     "4. 所有 evidence_turn_ids 必须逐字使用 task_input.turns[].turn_id；"
@@ -290,9 +294,31 @@ EXTRACTION_SYSTEM_PROMPT = (
     "initial.trapped_count、initial.injured_count、initial.occupancy、initial.dispatch_force、"
     "initial.contact、initial.arrival，以及楼层 incident_floor）：\n"
     "   - 文本类初报字段的 value_proposal.value 须是所引原话逐字子串（basis.kind='literal'）；\n"
-    "   - 人数类（initial.trapped_count / initial.injured_count）仅在原话提及具体数字时抽取整数，"
-    "不确定的估计（如“好像有2个人”）设 epistemic='uncertain'；未提及则不要抽取。\n"
-    "   - 预计到达（如“几分钟就到”）须设 epistemic='estimated'，绝不当作已到场。"
+    "   - 纯整数类字段：incident_floor（如 4、5，地下室填 -1，严禁填 '4楼'/'5楼' 字符串）、"
+    "initial.trapped_count 与 initial.injured_count（仅原话提及具体数字时填纯整数如 2、1，"
+    "严禁填 '2人' 或原句字符串；不确定如“好像有2个人”设 epistemic='uncertain'；未提及不要抽取）。\n"
+    "   - 预计到达（如“几分钟就到”）须设 epistemic='estimated'，绝不当作已到场。\n"
+    "6. 顶层 issues 默认填 []；仅在整通对话无可抽取内容时填 NO_EXTRACTABLE_CONTENT。"
+    "严禁将“未提及受伤人数/联系方式/到场时间”等正常缺失字段写入 issues"
+    "（缺失字段由下游自动生成《重点待核》，写入 issues 会误拦其他事实准入）。"
+)
+
+_INTEGER_SLOT_RELATIONS = frozenset(
+    {
+        "incident_floor",
+        "person_floor",
+        "building_total_floors",
+        "trapped_count",
+        "inside_count",
+        "evacuated_count",
+        "rescued_count",
+        "civilian_injured_count",
+        "civilian_dead_count",
+        "team_injured_count",
+        "team_dead_count",
+        "initial.trapped_count",
+        "initial.injured_count",
+    }
 )
 
 
@@ -553,6 +579,18 @@ def compile_extract_rows(
 
             if claim["epistemic"] == "explicit_unknown" and proposed_value is not None:
                 raise ValueError("explicit_unknown declaration requires null proposed value")
+            if identity["relation"] in _INTEGER_SLOT_RELATIONS and proposed_value is not None:
+                is_valid_range = (
+                    isinstance(proposed_value, dict)
+                    and proposed_value.get("kind") == "range"
+                    and type(proposed_value.get("min")) is int
+                    and type(proposed_value.get("max")) is int
+                )
+                if type(proposed_value) is not int and not is_valid_range:
+                    raise ValueError(
+                        f"claim {ckey!r} 的 relation={identity['relation']!r} 要求纯整数值"
+                        f"（如 4、5、2，地下室用负整数），禁止填字符串 {proposed_value!r}"
+                    )
             time_text = claim["time_text"]
             if time_text is not None and not any(
                 time_text in turns[tid]["text"] for tid in cand_turn_ids
@@ -625,7 +663,14 @@ def compile_extract_rows(
             if cue_ids:
                 cue_cutoff = max(turns[tid]["turn_index"] for tid in cue_ids)
                 if any(turns[tid]["turn_index"] > cue_cutoff for tid in all_op_tids):
-                    raise ValueError("explicit operation cue precedes selected claim or dependency")
+                    latest_tid = max(all_op_tids, key=lambda tid: turns[tid]["turn_index"])
+                    raise ValueError(
+                        f"explicit operation cue precedes selected claim or dependency: "
+                        f"{op_type} targeting {op['target_claim_keys']} has "
+                        f"operation.evidence_turn_ids={cue_ids} (max turn_index={cue_cutoff}), "
+                        f"must include latest turn_id {latest_tid!r} "
+                        f"(turn_index={turns[latest_tid]['turn_index']})"
+                    )
             if op_type != "NO_OP" and not any(tid in delta for tid in all_op_tids):
                 raise ValueError("operation lacks current delta evidence")
 

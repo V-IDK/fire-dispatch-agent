@@ -106,34 +106,91 @@ def should_prefetch_situation_context(query: str) -> bool:
     return any(kw in q for kw in _SITUATION_PREFETCH_KEYWORDS)
 
 
+def _compact_timeline_entry(entry: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(entry, dict):
+        return None
+    details = entry.get("details")
+    slim_details = (
+        {k: v for k, v in details.items() if k != "quotes"}
+        if isinstance(details, dict)
+        else details
+    )
+    return {
+        "event_id": entry.get("event_id"),
+        "timestamp_utc": entry.get("timestamp_utc"),
+        "source_type": entry.get("source_type"),
+        "verification_level": entry.get("verification_level"),
+        "actor": entry.get("actor"),
+        "summary": entry.get("summary"),
+        "details": slim_details,
+    }
+
+
 def _compact_situation_payload(session: CommandSessionState) -> dict[str, Any]:
-    """Build a concise, non-instruction JSON payload of prefetched multi-source context."""
+    """Build a concise, deduplicated JSON payload of prefetched multi-source context."""
     payload: dict[str, Any] = {}
     if session.situation_timeline is not None:
         tl = session.situation_timeline
+        latest_ov = tl.get("latest_overall")
         payload["situation_timeline"] = {
-            k: tl.get(k)
-            for k in (
-                "incident_id",
-                "has_on_site_feedback",
-                "source_counts",
-                "latest_by_source",
-                "latest_overall",
-                "timeline",
-            )
+            "incident_id": tl.get("incident_id"),
+            "has_on_site_feedback": tl.get("has_on_site_feedback"),
+            "source_counts": tl.get("source_counts"),
+            "latest_overall": (
+                {
+                    "timestamp_utc": latest_ov.get("timestamp_utc"),
+                    "source_type": latest_ov.get("source_type"),
+                    "verification_level": latest_ov.get("verification_level"),
+                    "actor": latest_ov.get("actor"),
+                    "summary": latest_ov.get("summary"),
+                }
+                if isinstance(latest_ov, dict)
+                else None
+            ),
+            "timeline": [_compact_timeline_entry(e) for e in (tl.get("timeline") or [])],
         }
     if session.upstream_context is not None:
         uc = session.upstream_context
         payload["upstream_context"] = {
-            k: uc.get(k)
-            for k in (
-                "call_count",
-                "call_ids",
-                "unclosed_call_ids",
-                "review_checks",
-                "verbatim_quotes",
-                "has_initial_report",
-            )
+            "call_count": uc.get("call_count"),
+            "call_ids": uc.get("call_ids"),
+            "unclosed_call_ids": uc.get("unclosed_call_ids"),
+            "has_initial_report": uc.get("has_initial_report"),
+            "review_checks": uc.get("review_checks"),
+            "current_facts": [
+                {
+                    "call_id": f.get("call_id"),
+                    "relation": f.get("relation"),
+                    "value": f.get("proposed_value"),
+                }
+                for f in (uc.get("current_facts") or [])
+            ],
+            "unresolved_facts": [
+                {
+                    "call_id": f.get("call_id"),
+                    "relation": f.get("relation"),
+                    "value": f.get("proposed_value"),
+                    "epistemic": f.get("epistemic"),
+                }
+                for f in (uc.get("unresolved_facts") or [])
+            ],
+            "disputed_facts": [
+                {
+                    "call_id": f.get("call_id"),
+                    "relation": f.get("relation"),
+                    "value": f.get("proposed_value"),
+                }
+                for f in (uc.get("disputed_facts") or [])
+            ],
+            "verbatim_quotes": [
+                {
+                    "call_id": q.get("call_id"),
+                    "turn_id": q.get("turn_id"),
+                    "role": q.get("source_kind"),
+                    "quote": q.get("quote"),
+                }
+                for q in (uc.get("verbatim_quotes") or [])
+            ],
         }
     return payload
 
@@ -449,7 +506,7 @@ class CommandAgent:
     ) -> Iterator[AgentEvent]:
         """Execute a command Q&A turn and yield SSE-ready `AgentEvent` objects."""
         if not query or not query.strip():
-            yield AgentEvent("error", {"error": "查询内容不能为空"})
+            yield AgentEvent("error", {"error": "查询内容不能为空", "message": "查询内容不能为空"})
             return
 
         conv_id = conversation_id or uuid.uuid4().hex
@@ -471,6 +528,12 @@ class CommandAgent:
             },
         ) as root_span:
             root_span.set_content_attribute("command.query", query)
+            explicit_leaf = (
+                leaf_id.strip() if isinstance(leaf_id, str) and leaf_id.strip() else None
+            )
+            if explicit_leaf is not None:
+                # Validate leaf existence before creating/updating conversation to avoid orphan rows
+                self.repo.get_session_branch(conv_id, leaf_id=explicit_leaf)
             self.repo.upsert_conversation(
                 conversation_id=conv_id,
                 first_prompt=query,
@@ -479,8 +542,8 @@ class CommandAgent:
             )
             conv_meta = self.repo.get_conversation(conv_id)
             parent_leaf_id = (
-                leaf_id.strip()
-                if isinstance(leaf_id, str) and leaf_id.strip()
+                explicit_leaf
+                if explicit_leaf is not None
                 else (conv_meta.get("active_leaf_id") if conv_meta else None)
             )
             if history is None:
@@ -610,7 +673,7 @@ class CommandAgent:
     ) -> AsyncIterator[AgentEvent]:
         """Async non-blocking version of `stream_query` for FastAPI SSE streaming."""
         if not query or not query.strip():
-            yield AgentEvent("error", {"error": "查询内容不能为空"})
+            yield AgentEvent("error", {"error": "查询内容不能为空", "message": "查询内容不能为空"})
             return
 
         conv_id = conversation_id or uuid.uuid4().hex
@@ -633,6 +696,13 @@ class CommandAgent:
             },
         ) as root_span:
             root_span.set_content_attribute("command.query", query)
+            explicit_leaf = (
+                leaf_id.strip() if isinstance(leaf_id, str) and leaf_id.strip() else None
+            )
+            if explicit_leaf is not None:
+                await asyncio.to_thread(
+                    self.repo.get_session_branch, conv_id, leaf_id=explicit_leaf
+                )
             await asyncio.to_thread(
                 self.repo.upsert_conversation,
                 conversation_id=conv_id,
@@ -642,8 +712,8 @@ class CommandAgent:
             )
             conv_meta = await asyncio.to_thread(self.repo.get_conversation, conv_id)
             parent_leaf_id = (
-                leaf_id.strip()
-                if isinstance(leaf_id, str) and leaf_id.strip()
+                explicit_leaf
+                if explicit_leaf is not None
                 else (conv_meta.get("active_leaf_id") if conv_meta else None)
             )
             if history is None:
@@ -831,7 +901,7 @@ class CommandAgent:
 
     @staticmethod
     def _build_assistant_tool_message(resp: Any) -> dict[str, Any]:
-        return {
+        msg: dict[str, Any] = {
             "role": "assistant",
             "content": resp.content or "",
             "tool_calls": [
@@ -846,6 +916,9 @@ class CommandAgent:
                 for tc in resp.tool_calls
             ],
         }
+        if getattr(resp, "reasoning_content", ""):
+            msg["reasoning_content"] = resp.reasoning_content
+        return msg
 
     def _prepare_react_loop(
         self,
@@ -911,7 +984,11 @@ class CommandAgent:
         resp_content: str, buffered_deltas: list[str]
     ) -> tuple[str, list[AgentEvent]]:
         final_answer = resp_content.strip() or "已完成查询。"
-        if buffered_deltas:
+        if (
+            buffered_deltas
+            and resp_content.strip()
+            and "".join(buffered_deltas).strip() == resp_content.strip()
+        ):
             return final_answer, [
                 AgentEvent("answer", {"text": d, "delta": True, "progress": 95})
                 for d in buffered_deltas
@@ -1165,7 +1242,7 @@ class CommandAgent:
                     continue
 
                 final_answer, answer_evs = self._final_answer_events(resp.content, step_deltas)
-                answer_parts.extend(step_deltas if step_deltas else [final_answer])
+                answer_parts.append(final_answer)
                 for ev in answer_evs:
                     yield ev
                 return

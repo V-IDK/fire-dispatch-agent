@@ -61,6 +61,13 @@ env/
 htmlcov/
 
 # =========================
+# Frontend Build Artifacts
+# =========================
+node_modules/
+web/dist/
+web/.vite/
+
+# =========================
 # IDE, OS & Scratch
 # =========================
 .vscode/

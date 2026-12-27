@@ -50,6 +50,11 @@ ADVISORY_ISSUES = frozenset(
         "NON_FACT_SPEECH_ACT",
     }
 )
+_ADVISORY_ISSUE_PREFIXES = ("missing_", "unmentioned_", "not_mentioned_")
+
+
+def _is_advisory_issue(code: str) -> bool:
+    return code in ADVISORY_ISSUES or code.lower().startswith(_ADVISORY_ISSUE_PREFIXES)
 
 
 def _fact_identity(fact: dict[str, Any]) -> tuple[Any, Any, Any]:
@@ -196,7 +201,7 @@ def execute_admission(
         return [
             "producer_issue:" + issue["code"]
             for issue in proposal["issues"]
-            if issue["code"] not in ADVISORY_ISSUES
+            if not _is_advisory_issue(str(issue.get("code") or ""))
             and (not issue["refs"] or bool(refs.intersection(issue["refs"])))
         ]
 

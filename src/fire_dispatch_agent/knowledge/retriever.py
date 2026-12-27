@@ -8,6 +8,7 @@ import math
 import os
 import re
 import threading
+import time
 import uuid
 from collections import Counter, OrderedDict
 from dataclasses import dataclass
@@ -233,6 +234,7 @@ class LocalHybridRetriever:
         embedding_batch_size: int = 16,
         max_chunk_chars: int = 1000,
         chunk_overlap: int = 150,
+        embedding_error_cooldown_seconds: float = 60.0,
     ) -> None:
         self.knowledge_dir = (
             Path(knowledge_dir).resolve()
@@ -247,12 +249,14 @@ class LocalHybridRetriever:
         self.embedding_batch_size = max(1, embedding_batch_size)
         self.max_chunk_chars = max_chunk_chars
         self.chunk_overlap = chunk_overlap
+        self.embedding_error_cooldown_seconds = max(0.0, embedding_error_cooldown_seconds)
         self.cards: list[KnowledgeCard] = []
         self._doc_freqs: dict[str, Counter[str]] = {}
         self._role_total_len: dict[str, int] = {}
         self._card_tfs: dict[str, Counter[str]] = {}
         self._embeddings: dict[str, list[float]] = {}
         self._query_embed_cache: OrderedDict[tuple[str, str], list[float]] = OrderedDict()
+        self._embed_disabled_until: float = 0.0
         self._cache_lock = threading.RLock()
         self._disk_lock = lock_for_path(self.embedding_cache_path)
         self.reload()
@@ -466,8 +470,19 @@ class LocalHybridRetriever:
         ranked = sorted(fused, key=lambda pair: (-pair[1], pair[0].rule_id))
         return [(c, round(s, 4)) for c, s in ranked if s >= min_score][:top_k]
 
+    def _is_embedding_circuit_open(self) -> bool:
+        with self._cache_lock:
+            return time.monotonic() < self._embed_disabled_until
+
+    def _trip_embedding_circuit(self) -> None:
+        if self.embedding_error_cooldown_seconds > 0.0:
+            with self._cache_lock:
+                self._embed_disabled_until = (
+                    time.monotonic() + self.embedding_error_cooldown_seconds
+                )
+
     def _get_query_embedding(self, query: str) -> list[float] | None:
-        if self.llm_client is None:
+        if self.llm_client is None or self._is_embedding_circuit_open():
             return None
         cache_key = (self.embedding_model, query)
         with self._cache_lock:
@@ -478,6 +493,7 @@ class LocalHybridRetriever:
         try:
             q_vecs = self.llm_client.embed([query])
         except Exception:
+            self._trip_embedding_circuit()
             return None
         if not q_vecs or not q_vecs[0]:
             return None
@@ -489,7 +505,7 @@ class LocalHybridRetriever:
         return vec
 
     def _vector_scores(self, query: str, cards: list[KnowledgeCard]) -> dict[str, float]:
-        if self.llm_client is None or not cards:
+        if self.llm_client is None or not cards or self._is_embedding_circuit_open():
             return {}
         with self._cache_lock:
             missing = [c for c in cards if self._cache_key(c) not in self._embeddings]
@@ -499,6 +515,7 @@ class LocalHybridRetriever:
                 try:
                     vectors = self.llm_client.embed([c.content for c in batch])
                 except Exception:
+                    self._trip_embedding_circuit()
                     return {}
                 if vectors is None or len(vectors) != len(batch):
                     return {}

@@ -127,8 +127,19 @@ def _validate_single_chart(raw: Any) -> dict[str, Any] | None:
     }
 
 
+def _as_clean_str(val: Any) -> str:
+    if val is None or isinstance(val, (bool, dict, list)):
+        return ""
+    return str(val).strip()
+
+
 def validate_charts_payload(charts: Any) -> list[dict[str, Any]]:
     """Validate 1~3 structured chart definitions (`bar` / `line` / `pie`)."""
+    if isinstance(charts, str) and charts.strip():
+        try:
+            charts = json.loads(charts)
+        except ValueError as exc:
+            raise ValueError("charts JSON string could not be parsed") from exc
     if not isinstance(charts, list) or not charts:
         raise ValueError("charts must be a non-empty list")
     valid = [c for raw in charts[:3] if (c := _validate_single_chart(raw)) is not None]
@@ -182,7 +193,7 @@ class CommandToolset:
         self.group_max_messages = group_max_messages
 
     def _resolve_incident_id(self, incident_id: str | None) -> str:
-        return (incident_id or self.session.incident_id or "").strip()
+        return _as_clean_str(incident_id) or _as_clean_str(self.session.incident_id)
 
     # ------------------------------------------------------------------
     # Tool 1: Upstream Incident Context Bridge (`incident_id`, multi-call)
@@ -368,7 +379,8 @@ class CommandToolset:
     ) -> dict[str, Any]:
         """Resolve `sqlId` template or dynamic SQL, enforce AST guard, and auto-fuse group chat."""
         effective_incident = self._resolve_incident_id(incident_id) or None
-        raw_sql = (sql or "").strip()
+        raw_sql = _as_clean_str(sql)
+        clean_id = _as_clean_str(sql_id)
         resolved_source = "dynamic_sql"
 
         with get_tracer().start_span(
@@ -376,12 +388,11 @@ class CommandToolset:
             kind="tool",
             attributes={
                 "incident_id": effective_incident,
-                "sql.sql_id": sql_id,
-                "sql.result_name": result_name,
+                "sql.sql_id": clean_id or None,
+                "sql.result_name": _as_clean_str(result_name) or None,
             },
         ) as span:
-            if sql_id and sql_id.strip():
-                clean_id = sql_id.strip()
+            if clean_id:
                 if (from_guide := self.session.guide_sqls.get(clean_id)) is not None:
                     raw_sql, resolved_source = from_guide, f"guide:{clean_id}"
                 elif (
@@ -394,7 +405,12 @@ class CommandToolset:
                         f"scenario:{self.session.scenario_id}/{clean_id}",
                     )
                 elif not raw_sql:
-                    err = f"未找到 sqlId={clean_id}（当前可用: {list(self.session.guide_sqls)}）"
+                    avail = list(self.session.guide_sqls)
+                    if self.session.scenario_id and (
+                        sc := self.scenario_registry.find_by_id(self.session.scenario_id)
+                    ):
+                        avail.extend(e.id for e in sc.sqls if e.id not in avail)
+                    err = f"未找到 sqlId={clean_id}（当前可用: {avail}）"
                     span.set_status("error", err)
                     return {"success": False, "error": err}
 
@@ -409,7 +425,7 @@ class CommandToolset:
                 span.set_status("error", str(exc))
                 return {"success": False, "error": str(exc)}
 
-            name = (result_name or sql_id or "查询结果").strip()
+            name = _as_clean_str(result_name) or clean_id or "查询结果"
             self.session.add_thinking(f"正在执行只读查询「{name}」（来源：{resolved_source}）...")
 
             try:
@@ -439,7 +455,7 @@ class CommandToolset:
             response: dict[str, Any] = {
                 "success": True,
                 "result_name": name,
-                **({"sql_id": sql_id.strip()} if sql_id and sql_id.strip() else {}),
+                **({"sql_id": clean_id} if clean_id else {}),
                 "record_count": query_result.row_count,
                 "columns": query_result.columns,
                 "truncated": query_result.truncated,
@@ -450,8 +466,14 @@ class CommandToolset:
             if effective_incident and any(
                 t in FIELD_SITUATION_TABLES for t in query_result.referenced_tables
             ):
-                had_group = self.session.group_messages_result is not None
-                if self.session.situation_timeline is None:
+                had_group = (
+                    self.session.group_messages_result is not None
+                    and self.session.group_messages_result.get("incident_id") == effective_incident
+                )
+                if (
+                    self.session.situation_timeline is None
+                    or self.session.situation_timeline.get("incident_id") != effective_incident
+                ):
                     auto_fused = True
                     tl_res = self.get_incident_situation_timeline(effective_incident)
                     response["situation_timeline"] = {
@@ -464,12 +486,18 @@ class CommandToolset:
                             "timeline",
                         )
                     }
-                    if not had_group and self.session.group_messages_result is not None:
-                        response["group_messages"] = self.session.group_messages_result
-                if self.session.group_messages_result is None:
+                    if not had_group and tl_res.get("group_messages") is not None:
+                        response["group_messages"] = tl_res["group_messages"]
+                if (
+                    self.session.group_messages_result is None
+                    or self.session.group_messages_result.get("incident_id") != effective_incident
+                ):
                     auto_fused = True
                     response["group_messages"] = self.query_group_messages(effective_incident)
-                if self.session.upstream_context is None:
+                if (
+                    self.session.upstream_context is None
+                    or self.session.upstream_context.get("incident_id") != effective_incident
+                ):
                     auto_fused = True
                     response["upstream_context"] = self.get_upstream_incident_context(
                         effective_incident
@@ -664,7 +692,12 @@ class CommandToolset:
         ]
 
     def dispatch(self, name: str, arguments: dict[str, Any]) -> str:
-        if isinstance(arguments, dict) and arguments.get("_parse_error"):
+        if not isinstance(arguments, dict):
+            return json.dumps(
+                {"success": False, "error": f"工具 {name} 参数必须是 JSON 对象"},
+                ensure_ascii=False,
+            )
+        if arguments.get("_parse_error"):
             return json.dumps(
                 {
                     "success": False,
@@ -689,14 +722,19 @@ class CommandToolset:
                 result_name=a.get("result_name"),
             ),
             "query_group_messages": lambda a: self.query_group_messages(a.get("incident_id")),
-            "retrieve_knowledge": lambda a: self.retrieve_knowledge(str(a.get("query") or "")),
+            "retrieve_knowledge": lambda a: self.retrieve_knowledge(
+                _as_clean_str(a.get("query"))
+            ),
             "get_table_schema": lambda a: self.get_table_schema(a.get("table_names")),
             "submit_charts": lambda a: self.submit_charts(a.get("charts") or []),
         }
         handler = handlers.get(name)
-        out = (
-            handler(arguments)
-            if handler is not None
-            else {"success": False, "error": f"Unknown tool: {name}"}
-        )
+        if handler is None:
+            return json.dumps(
+                {"success": False, "error": f"Unknown tool: {name}"}, ensure_ascii=False
+            )
+        try:
+            out = handler(arguments)
+        except Exception as exc:
+            out = {"success": False, "error": f"工具 {name} 执行失败：{exc}"}
         return json.dumps(out, ensure_ascii=False)

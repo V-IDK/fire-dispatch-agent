@@ -300,7 +300,7 @@ class StorageRepository:
         state_version: int,
         view: dict[str, Any],
     ) -> None:
-        with get_connection(self.db_path) as conn:
+        with immediate_transaction(self.db_path) as conn:
             conn.execute(
                 """
                 INSERT INTO incident_views
@@ -313,7 +313,6 @@ class StorageRepository:
                 """,
                 (incident_id, call_id, state_version, json_dumps_canonical(view), _utc_now()),
             )
-            conn.commit()
 
     def _fetch_incident_views(
         self, conn: sqlite3.Connection, incident_id: str, call_id: str | None = None
@@ -365,7 +364,7 @@ class StorageRepository:
         fact_plan: dict[str, Any],
         review_checks: list[str],
     ) -> None:
-        with get_connection(self.db_path) as conn:
+        with immediate_transaction(self.db_path) as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO incident_reports (
@@ -390,7 +389,6 @@ class StorageRepository:
                     _utc_now(),
                 ),
             )
-            conn.commit()
 
     def _fetch_incident_reports(
         self, conn: sqlite3.Connection, incident_id: str, call_id: str | None = None
@@ -450,6 +448,110 @@ class StorageRepository:
                 "SELECT * FROM incidents WHERE incident_id = ?", (incident_id,)
             ).fetchone()
         return dict(row) if row is not None else None
+
+    def list_incidents(self, *, limit: int = 100) -> list[dict[str, Any]]:
+        """List all sandbox and upstream-only incidents with multi-source summary counts."""
+        with get_connection(self.db_path) as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    i.incident_id, i.alarm_number, i.incident_name, i.address, i.district,
+                    i.category_code, i.category_name, i.alarm_level, i.status, i.summary,
+                    i.alarm_time, i.commander, i.lat, i.lon,
+                    (SELECT COUNT(*) FROM incident_views v
+                        WHERE v.incident_id = i.incident_id) AS upstream_view_count,
+                    (SELECT COUNT(*) FROM incident_reports r
+                        WHERE r.incident_id = i.incident_id) AS initial_report_count,
+                    (SELECT COUNT(*) FROM dispatched_units d
+                        WHERE d.incident_id = i.incident_id) AS dispatched_unit_count,
+                    (SELECT COUNT(*) FROM field_updates f
+                        WHERE f.incident_id = i.incident_id) AS field_update_count,
+                    (SELECT COUNT(*) FROM group_messages g
+                        WHERE g.incident_id = i.incident_id AND g.is_withdraw = 0)
+                        AS group_message_count
+                FROM incidents i
+                ORDER BY i.alarm_time DESC, i.incident_id DESC
+                LIMIT ?
+                """,
+                (max(1, min(limit, 500)),),
+            ).fetchall()
+            results = [dict(r) for r in rows]
+            known_ids = {r["incident_id"] for r in results}
+
+            # Include any upstream-only incidents missing an `incidents` projection row
+            extra_rows = conn.execute(
+                """
+                SELECT incident_id, COUNT(*) AS view_cnt, MAX(updated_at) AS last_updated
+                FROM incident_views
+                GROUP BY incident_id
+                ORDER BY last_updated DESC
+                """
+            ).fetchall()
+            for ex in extra_rows:
+                inc_id = ex["incident_id"]
+                if inc_id in known_ids:
+                    continue
+                rpt_cnt = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM incident_reports WHERE incident_id = ?",
+                    (inc_id,),
+                ).fetchone()["cnt"]
+                results.append(
+                    {
+                        "incident_id": inc_id,
+                        "alarm_number": inc_id,
+                        "incident_name": f"上游接报警情 {inc_id}",
+                        "address": "待核实",
+                        "district": "待核",
+                        "category_code": "00000",
+                        "category_name": "待核",
+                        "alarm_level": 1,
+                        "status": UPSTREAM_INCIDENT_STATUS,
+                        "summary": "",
+                        "alarm_time": ex["last_updated"] or "",
+                        "commander": None,
+                        "lat": None,
+                        "lon": None,
+                        "upstream_view_count": int(ex["view_cnt"]),
+                        "initial_report_count": int(rpt_cnt),
+                        "dispatched_unit_count": 0,
+                        "field_update_count": 0,
+                        "group_message_count": 0,
+                    }
+                )
+        return results[:limit]
+
+    def get_group_media_metadata(self, media_id: str) -> dict[str, Any] | None:
+        """Look up synthetic media metadata from unretracted group_messages by `media_id`."""
+        with get_connection(self.db_path) as conn:
+            rows = conn.execute(
+                """
+                SELECT message_id, incident_id, group_id, sender_name, role_name,
+                       message_type, content, send_time_ms
+                FROM group_messages
+                WHERE is_withdraw = 0 AND content LIKE ?
+                ORDER BY send_time_ms DESC
+                LIMIT 20
+                """,
+                (f'%"{media_id}"%',),
+            ).fetchall()
+        for row in rows:
+            try:
+                parsed = json.loads(str(row["content"] or ""))
+            except ValueError:
+                continue
+            if isinstance(parsed, dict) and parsed.get("media_id") == media_id:
+                return {
+                    "media_id": media_id,
+                    "incident_id": row["incident_id"],
+                    "message_id": row["message_id"],
+                    "sender_name": row["sender_name"],
+                    "role_name": row["role_name"],
+                    "message_type": row["message_type"],
+                    "filename": str(parsed.get("filename") or f"{media_id}.bin"),
+                    "uploaded_at": str(parsed.get("uploaded_at") or ""),
+                    "size_bytes": parsed.get("size_bytes"),
+                }
+        return None
 
     def upsert_incident_from_upstream(
         self,
@@ -512,7 +614,7 @@ class StorageRepository:
         summary = f"[上游接警:{call_id}] {summary_core}"
         effective_alarm_time = (alarm_time or "").strip() or _utc_now()
 
-        with get_connection(self.db_path) as conn:
+        with immediate_transaction(self.db_path) as conn:
             existing_row = conn.execute(
                 "SELECT * FROM incidents WHERE incident_id = ?", (incident_id,)
             ).fetchone()
@@ -539,7 +641,6 @@ class StorageRepository:
                         effective_alarm_time,
                     ),
                 )
-                conn.commit()
                 return {"action": "inserted", "incident_id": incident_id}
 
             existing = dict(existing_row)
@@ -576,7 +677,6 @@ class StorageRepository:
                 f"UPDATE incidents SET {set_clause} WHERE incident_id = ?",
                 (*updates.values(), incident_id),
             )
-            conn.commit()
             return {"action": action, "incident_id": incident_id}
 
     def _query_group_messages_conn(
@@ -913,7 +1013,7 @@ class StorageRepository:
     def save_pipeline_checkpoint(
         self, *, call_id: str, incident_id: str, checkpoint: dict[str, Any]
     ) -> None:
-        with get_connection(self.db_path) as conn:
+        with immediate_transaction(self.db_path) as conn:
             conn.execute(
                 """
                 INSERT INTO pipeline_checkpoints (call_id, incident_id, checkpoint_json, updated_at)
@@ -925,7 +1025,6 @@ class StorageRepository:
                 """,
                 (call_id, incident_id, json_dumps_canonical(checkpoint), _utc_now()),
             )
-            conn.commit()
 
     # ------------------------------------------------------------------
     # Conversations & Append-Only Session Tree (`session_entries`)
@@ -941,7 +1040,7 @@ class StorageRepository:
     ) -> None:
         title = " ".join(first_prompt.split())[:30] or "新会话"
         now = _utc_now()
-        with get_connection(self.db_path) as conn:
+        with immediate_transaction(self.db_path) as conn:
             conn.execute(
                 """
                 INSERT INTO conversations
@@ -954,7 +1053,6 @@ class StorageRepository:
                 """,
                 (conversation_id, user_id, title, incident_id, now, now),
             )
-            conn.commit()
 
     def list_conversations(self, user_id: str | None = None) -> list[dict[str, Any]]:
         clause = "WHERE user_id = ?" if user_id else ""
@@ -1162,13 +1260,12 @@ class StorageRepository:
         entries = self.list_session_entries(conversation_id)
         active_path = _walk_branch(entries, leaf_id, conversation_id) if leaf_id is not None else []
 
-        with get_connection(self.db_path) as conn:
+        with immediate_transaction(self.db_path) as conn:
             conn.execute(
                 "UPDATE conversations SET active_leaf_id = ?, updated_at = ? "
                 "WHERE conversation_id = ?",
                 (leaf_id, _utc_now(), conversation_id),
             )
-            conn.commit()
 
         return {
             "conversation_id": conversation_id,
@@ -1271,12 +1368,11 @@ class StorageRepository:
         return messages
 
     def delete_conversation(self, conversation_id: str) -> int:
-        with get_connection(self.db_path) as conn:
+        with immediate_transaction(self.db_path) as conn:
             entry_cur = conn.execute(
                 "DELETE FROM session_entries WHERE conversation_id = ?", (conversation_id,)
             )
             conv_cur = conn.execute(
                 "DELETE FROM conversations WHERE conversation_id = ?", (conversation_id,)
             )
-            conn.commit()
         return entry_cur.rowcount + conv_cur.rowcount

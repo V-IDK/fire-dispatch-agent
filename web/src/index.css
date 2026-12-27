@@ -1,0 +1,105 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    font-family:
+      "Inter",
+      "PingFang SC",
+      "Microsoft YaHei",
+      system-ui,
+      -apple-system,
+      sans-serif;
+  }
+
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: rgba(148, 163, 184, 0.25);
+    border-radius: 9999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgba(148, 163, 184, 0.45);
+  }
+}
+
+.markdown-body {
+  line-height: 1.65;
+  font-size: 0.9rem;
+}
+.markdown-body h1 {
+  font-size: 1.15rem;
+  font-weight: 700;
+  color: #f8fafc;
+  margin: 0.75rem 0 0.5rem;
+}
+.markdown-body h2 {
+  font-size: 1rem;
+  font-weight: 700;
+  color: #f1f5f9;
+  margin: 0.75rem 0 0.4rem;
+  padding-bottom: 0.2rem;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.18);
+}
+.markdown-body h3 {
+  font-size: 0.92rem;
+  font-weight: 600;
+  color: #e2e8f0;
+  margin: 0.6rem 0 0.3rem;
+}
+.markdown-body p {
+  margin: 0.35rem 0;
+}
+.markdown-body ul,
+.markdown-body ol {
+  margin: 0.35rem 0 0.5rem 1.25rem;
+}
+.markdown-body ul {
+  list-style-type: disc;
+}
+.markdown-body ol {
+  list-style-type: decimal;
+}
+.markdown-body li {
+  margin: 0.2rem 0;
+}
+.markdown-body blockquote {
+  border-left: 3px solid #f59e0b;
+  padding: 0.25rem 0.75rem;
+  margin: 0.4rem 0;
+  background: rgba(245, 158, 11, 0.08);
+  color: #fde68a;
+  border-radius: 0 0.375rem 0.375rem 0;
+}
+.markdown-body table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.5rem 0;
+  font-size: 0.82rem;
+}
+.markdown-body th,
+.markdown-body td {
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  padding: 0.35rem 0.55rem;
+  text-align: left;
+}
+.markdown-body th {
+  background: rgba(30, 41, 59, 0.85);
+  color: #cbd5e1;
+  font-weight: 600;
+}
+.markdown-body code {
+  background: rgba(15, 23, 42, 0.8);
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  padding: 0.08rem 0.3rem;
+  border-radius: 0.25rem;
+  font-size: 0.82em;
+  color: #fbbf24;
+}

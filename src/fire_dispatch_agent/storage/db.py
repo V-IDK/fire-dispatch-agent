@@ -44,6 +44,7 @@ def get_connection(db_path: str | Path) -> Iterator[sqlite3.Connection]:
     conn = sqlite3.connect(str(Path(db_path).resolve()), timeout=30.0)
     conn.row_factory = sqlite3.Row
     try:
+        conn.execute("PRAGMA busy_timeout=30000;")
         yield conn
     finally:
         conn.close()
@@ -55,6 +56,7 @@ def immediate_transaction(db_path: str | Path) -> Iterator[sqlite3.Connection]:
     conn = sqlite3.connect(str(Path(db_path).resolve()), timeout=30.0, isolation_level=None)
     conn.row_factory = sqlite3.Row
     try:
+        conn.execute("PRAGMA busy_timeout=30000;")
         conn.execute("BEGIN IMMEDIATE")
         yield conn
         conn.commit()
@@ -75,6 +77,7 @@ def get_readonly_connection(db_path: str | Path) -> Iterator[sqlite3.Connection]
     conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=30.0)
     conn.row_factory = sqlite3.Row
     try:
+        conn.execute("PRAGMA busy_timeout=30000;")
         conn.execute("PRAGMA query_only=ON;")
         yield conn
     finally:

@@ -12,6 +12,57 @@ class HealthResponse(BaseModel):
     mode: str
     version: str
     db_path: str
+    llm_model: str = ""
+    embeddings_enabled: bool = False
+    asr_backend: str = "none"
+    trace_enabled: bool = True
+    web_ui_built: bool = False
+
+
+class IncidentSummary(BaseModel):
+    incident_id: str
+    alarm_number: str
+    incident_name: str
+    address: str
+    district: str
+    category_code: str
+    category_name: str
+    alarm_level: int = 1
+    status: str
+    summary: str = ""
+    alarm_time: str
+    commander: str | None = None
+    lat: float | None = None
+    lon: float | None = None
+    upstream_view_count: int = 0
+    initial_report_count: int = 0
+    dispatched_unit_count: int = 0
+    field_update_count: int = 0
+    group_message_count: int = 0
+
+
+class IncidentListResponse(BaseModel):
+    incidents: list[IncidentSummary] = Field(default_factory=list)
+    count: int = 0
+
+
+class FixtureSummary(BaseModel):
+    name: str
+    incident_id: str
+    call_id: str
+    cutoff_id: str
+    turn_count: int
+    preview: str = ""
+
+
+class FixtureListResponse(BaseModel):
+    fixtures: list[FixtureSummary] = Field(default_factory=list)
+    count: int = 0
+
+
+class FixtureDetailResponse(BaseModel):
+    name: str
+    task_input: dict[str, Any]
 
 
 class IntakeRequest(BaseModel):
@@ -47,6 +98,8 @@ class IntakeResponse(BaseModel):
     review_checks: list[str] = Field(default_factory=list)
     routing: dict[str, Any] | None = None
     role_audit: dict[str, Any] | None = None
+    view: dict[str, Any] | None = None
+    task_input: dict[str, Any] | None = None
 
 
 class ChatRequest(BaseModel):
@@ -85,6 +138,27 @@ class ChatResponse(BaseModel):
     trace_id: str | None = None
 
 
+class ConversationItem(BaseModel):
+    conversation_id: str
+    user_id: str | None = None
+    title: str
+    incident_id: str | None = None
+    active_leaf_id: str | None = None
+    created_at: str
+    updated_at: str
+
+
+class ConversationListResponse(BaseModel):
+    conversations: list[ConversationItem] = Field(default_factory=list)
+    count: int = 0
+
+
+class ConversationMessagesResponse(BaseModel):
+    conversation_id: str
+    messages: list[dict[str, Any]] = Field(default_factory=list)
+    count: int = 0
+
+
 class CompactRequest(BaseModel):
     leaf_id: str | None = Field(
         default=None,
@@ -111,3 +185,27 @@ class ConversationDeleteResponse(BaseModel):
     conversation_id: str
     deleted: bool
     deleted_rows: int
+
+
+class TraceSummaryItem(BaseModel):
+    trace_id: str
+    root_name: str
+    incident_id: str | None = None
+    start_time: str
+    end_time: str
+    duration_ms: float
+    status: str
+    span_count: int
+    llm_call_count: int
+    tool_call_count: int
+    retrieval_count: int
+    error_count: int
+    input_tokens: int
+    output_tokens: int
+    reasoning_tokens: int
+    total_tokens: int
+
+
+class TraceListResponse(BaseModel):
+    traces: list[TraceSummaryItem] = Field(default_factory=list)
+    count: int = 0

@@ -85,6 +85,8 @@ class Settings(BaseSettings):
     configs_dir: Path = Path("./configs")
     schemas_dir: Path = Path("./schemas")
     sandbox_db: Path = Path("./runs/sandbox.sqlite3")
+    web_dist_dir: Path = Path("./web/dist")
+    cors_origins: str = "*"
 
     # Optional ASR settings
     asr_backend: Literal["none", "faster-whisper"] = "none"
@@ -169,6 +171,15 @@ class Settings(BaseSettings):
     @property
     def resolved_sandbox_db(self) -> Path:
         return self.resolve_path(self.sandbox_db)
+
+    @property
+    def resolved_web_dist_dir(self) -> Path:
+        return self.resolve_path(self.web_dist_dir)
+
+    @property
+    def parsed_cors_origins(self) -> list[str]:
+        origins = [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+        return origins or ["*"]
 
     @property
     def resolved_llm_ledger_path(self) -> Path | None:

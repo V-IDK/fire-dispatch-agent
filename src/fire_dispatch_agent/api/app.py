@@ -1,16 +1,21 @@
-"""FastAPI server exposing unified upstream intake and downstream SSE command Q&A endpoints."""
+"""FastAPI server exposing unified upstream intake, SSE command Q&A & optional SPA web UI."""
 
 from __future__ import annotations
 
+import html
 import json
+import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
+import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from jsonschema import ValidationError
 
 from fire_dispatch_agent import __version__
 from fire_dispatch_agent.admission.errors import AdmissionError
@@ -20,19 +25,65 @@ from fire_dispatch_agent.api.schemas import (
     ChatResponse,
     CompactRequest,
     ConversationDeleteResponse,
+    ConversationItem,
+    ConversationListResponse,
+    ConversationMessagesResponse,
+    FixtureDetailResponse,
+    FixtureListResponse,
+    FixtureSummary,
     HealthResponse,
+    IncidentListResponse,
+    IncidentSummary,
     IntakeRequest,
     IntakeResponse,
+    TraceListResponse,
+    TraceSummaryItem,
 )
 from fire_dispatch_agent.command.agent import CommandAgent
+from fire_dispatch_agent.command.sql_catalog import SAFE_ID_RE
 from fire_dispatch_agent.config import Settings, get_settings
 from fire_dispatch_agent.intake.pipeline import run_intake_pipeline
 from fire_dispatch_agent.observability import build_tracer_from_settings, use_tracer
 from fire_dispatch_agent.storage.sandbox import seed_sandbox
 
+_SAFE_FIXTURE_RE = re.compile(r"^[A-Za-z0-9_.-]+\.json$")
+
 
 def _format_sse(event: str, payload: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def _render_synthetic_media_svg(meta: dict[str, Any]) -> str:
+    """Render an offline-safe synthetic SVG preview card for sandbox group-chat media."""
+    title = html.escape(str(meta.get("filename") or meta.get("media_id") or "媒体附件"))
+    sender = html.escape(f"{meta.get('sender_name', '')} ({meta.get('role_name', '')})".strip())
+    inc_id = html.escape(str(meta.get("incident_id") or ""))
+    media_id = html.escape(str(meta.get("media_id") or ""))
+    uploaded = html.escape(str(meta.get("uploaded_at") or "合成沙盒媒体"))
+    size_b = meta.get("size_bytes")
+    size_txt = f"{size_b / 1024:.1f} KB" if isinstance(size_b, int) and size_b > 0 else "Synthetic"
+    return (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360">'
+        '<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">'
+        '<stop offset="0%" stop-color="#0f172a"/><stop offset="100%" stop-color="#1e293b"/>'
+        "</linearGradient></defs>"
+        '<rect width="640" height="360" rx="16" fill="url(#bg)"/>'
+        '<rect x="24" y="24" width="592" height="312" rx="12" fill="none" '
+        'stroke="#f59e0b" stroke-opacity="0.45" stroke-width="1.5" stroke-dasharray="6 4"/>'
+        '<text x="48" y="72" fill="#f59e0b" font-family="system-ui, sans-serif" '
+        'font-size="14" font-weight="700">FIRE DISPATCH AGENT · SYNTHETIC FIELD MEDIA</text>'
+        f'<text x="48" y="132" fill="#f8fafc" font-family="system-ui, sans-serif" '
+        f'font-size="24" font-weight="700">{title}</text>'
+        f'<text x="48" y="178" fill="#cbd5e1" font-family="system-ui, sans-serif" '
+        f'font-size="15">警情编号：{inc_id} ｜ 媒体ID：{media_id}</text>'
+        f'<text x="48" y="214" fill="#94a3b8" font-family="system-ui, sans-serif" '
+        f'font-size="14">上传人：{sender}</text>'
+        f'<text x="48" y="248" fill="#94a3b8" font-family="system-ui, sans-serif" '
+        f'font-size="14">时间：{uploaded} ｜ 大小：{html.escape(size_txt)}</text>'
+        '<text x="48" y="304" fill="#64748b" font-family="system-ui, sans-serif" '
+        'font-size="12">离线沙盒合成占位预览（无真实现场影像数据）</text>'
+        "</svg>"
+    )
 
 
 def create_app(
@@ -40,10 +91,16 @@ def create_app(
     settings: Settings | None = None,
     db_path: str | Path | None = None,
     auto_seed: bool = True,
+    web_dist_dir: str | Path | None = None,
 ) -> FastAPI:
     """Build the unified Fire Dispatch Agent FastAPI application."""
     cfg = settings or get_settings()
     resolved_db = Path(db_path).resolve() if db_path is not None else cfg.resolved_sandbox_db
+    resolved_web_dist = (
+        Path(web_dist_dir).resolve() if web_dist_dir is not None else cfg.resolved_web_dist_dir
+    )
+    has_web_ui = (resolved_web_dist / "index.html").is_file()
+
     if auto_seed:
         seed_sandbox(resolved_db)
 
@@ -70,7 +127,7 @@ def create_app(
     )
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origins=cfg.parsed_cors_origins,
         allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -98,7 +155,60 @@ def create_app(
     @app.get("/health", response_model=HealthResponse)
     def health() -> HealthResponse:
         return HealthResponse(
-            status="ok", mode=cfg.mode, version=__version__, db_path=str(resolved_db)
+            status="ok",
+            mode=cfg.mode,
+            version=__version__,
+            db_path=str(resolved_db),
+            llm_model="offline-replay-v1" if cfg.is_offline else cfg.llm_model,
+            embeddings_enabled=cfg.embeddings_enabled,
+            asr_backend=cfg.asr_backend,
+            trace_enabled=cfg.trace_enabled,
+            web_ui_built=has_web_ui,
+        )
+
+    @app.get("/api/fixtures", response_model=FixtureListResponse)
+    def list_fixtures() -> FixtureListResponse:
+        fixtures_dir = cfg.resolved_data_dir / "fixtures"
+        items: list[FixtureSummary] = []
+        if fixtures_dir.is_dir():
+            for path in sorted(fixtures_dir.glob("*.json")):
+                try:
+                    raw = json.loads(path.read_text(encoding="utf-8"))
+                    case = raw.get("case") or {}
+                    turns = raw.get("turns") or []
+                    caller_first = next(
+                        (
+                            str(t.get("text") or "")
+                            for t in turns
+                            if t.get("role") == "caller" or t.get("turn_index") == 2
+                        ),
+                        str(turns[0].get("text") or "") if turns else "",
+                    )
+                    items.append(
+                        FixtureSummary(
+                            name=path.name,
+                            incident_id=str(case.get("incident_id") or ""),
+                            call_id=str(case.get("call_id") or ""),
+                            cutoff_id=str(case.get("cutoff_id") or "end"),
+                            turn_count=len(turns),
+                            preview=caller_first[:80],
+                        )
+                    )
+                except (OSError, ValueError):
+                    continue
+        return FixtureListResponse(fixtures=items, count=len(items))
+
+    @app.get("/api/fixtures/{fixture_name}", response_model=FixtureDetailResponse)
+    def get_fixture(fixture_name: str) -> FixtureDetailResponse:
+        clean = fixture_name.strip()
+        if not _SAFE_FIXTURE_RE.fullmatch(clean) or ".." in clean:
+            raise HTTPException(status_code=400, detail="Invalid fixture filename.")
+        fixtures_dir = (cfg.resolved_data_dir / "fixtures").resolve()
+        target = (fixtures_dir / clean).resolve()
+        if not target.is_relative_to(fixtures_dir) or not target.is_file():
+            raise HTTPException(status_code=404, detail=f"Fixture {clean!r} not found.")
+        return FixtureDetailResponse(
+            name=clean, task_input=json.loads(target.read_text(encoding="utf-8"))
         )
 
     @app.post("/api/intake", response_model=IntakeResponse)
@@ -115,6 +225,14 @@ def create_app(
             )
         except (ValueError, AdmissionError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except httpx.TimeoutException as exc:
+            raise HTTPException(
+                status_code=504, detail=f"Upstream LLM request timed out: {exc}"
+            ) from exc
+        except (httpx.HTTPError, ValidationError, RuntimeError) as exc:
+            raise HTTPException(
+                status_code=502, detail=f"Upstream LLM gateway error: {exc}"
+            ) from exc
 
         view = result.get("view") or {}
         report = result.get("report") or {}
@@ -136,7 +254,14 @@ def create_app(
             review_checks=list(report.get("review_checks") or []),
             routing=report.get("routing"),
             role_audit=result.get("role_audit"),
+            view=view or None,
+            task_input=result.get("task_input") or req.task_input,
         )
+
+    @app.get("/api/incidents", response_model=IncidentListResponse)
+    def list_incidents(limit: int = Query(default=100, ge=1, le=500)) -> IncidentListResponse:
+        rows = [IncidentSummary.model_validate(r) for r in repo.list_incidents(limit=limit)]
+        return IncidentListResponse(incidents=rows, count=len(rows))
 
     @app.get("/api/incidents/{incident_id}")
     def get_incident_dossier(incident_id: str) -> dict[str, Any]:
@@ -151,6 +276,16 @@ def create_app(
             )
         return dossier
 
+    @app.get("/media/{media_id}")
+    def get_synthetic_media(media_id: str) -> Response:
+        clean_id = media_id.strip()
+        if not SAFE_ID_RE.fullmatch(clean_id) or ".." in clean_id:
+            raise HTTPException(status_code=400, detail="Invalid media_id.")
+        meta = repo.get_group_media_metadata(clean_id)
+        if meta is None:
+            raise HTTPException(status_code=404, detail=f"Media {clean_id!r} not found.")
+        return Response(content=_render_synthetic_media_svg(meta), media_type="image/svg+xml")
+
     @app.post("/api/chat", response_model=ChatResponse)
     def chat_sync(req: ChatRequest) -> ChatResponse:
         try:
@@ -163,6 +298,14 @@ def create_app(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except httpx.TimeoutException as exc:
+            raise HTTPException(
+                status_code=504, detail=f"Upstream LLM request timed out: {exc}"
+            ) from exc
+        except (httpx.HTTPError, ValidationError, RuntimeError) as exc:
+            raise HTTPException(
+                status_code=502, detail=f"Upstream LLM gateway error: {exc}"
+            ) from exc
         return ChatResponse.model_validate(res)
 
     @app.post("/api/chat/stream")
@@ -179,7 +322,7 @@ def create_app(
                     ):
                         yield _format_sse(ev.event_type, ev.data)
                 except Exception as exc:  # pragma: no cover - defensive SSE error frame
-                    yield _format_sse("error", {"error": True, "message": str(exc)})
+                    yield _format_sse("error", {"error": str(exc), "message": str(exc)})
 
         return StreamingResponse(
             event_generator(),
@@ -191,20 +334,27 @@ def create_app(
             },
         )
 
-    @app.get("/api/conversations")
-    def list_conversations(user_id: str | None = Query(default=None)) -> dict[str, Any]:
-        convs = repo.list_conversations(user_id=user_id)
-        return {"conversations": convs, "count": len(convs)}
+    @app.get("/api/conversations", response_model=ConversationListResponse)
+    def list_conversations(user_id: str | None = Query(default=None)) -> ConversationListResponse:
+        convs = [
+            ConversationItem.model_validate(c) for c in repo.list_conversations(user_id=user_id)
+        ]
+        return ConversationListResponse(conversations=convs, count=len(convs))
 
-    @app.get("/api/conversations/{conversation_id}/messages")
+    @app.get(
+        "/api/conversations/{conversation_id}/messages",
+        response_model=ConversationMessagesResponse,
+    )
     def get_conversation_messages(
         conversation_id: str, leaf_id: str | None = Query(default=None)
-    ) -> dict[str, Any]:
+    ) -> ConversationMessagesResponse:
         try:
             msgs = repo.list_chat_messages(conversation_id, leaf_id=leaf_id)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {"conversation_id": conversation_id, "messages": msgs, "count": len(msgs)}
+        return ConversationMessagesResponse(
+            conversation_id=conversation_id, messages=msgs, count=len(msgs)
+        )
 
     @app.get("/api/conversations/{conversation_id}/tree")
     def get_conversation_tree(
@@ -270,13 +420,16 @@ def create_app(
     ) -> ConversationDeleteResponse:
         return delete_conversation_rest(conversation_id)
 
-    @app.get("/api/traces")
+    @app.get("/api/traces", response_model=TraceListResponse)
     def list_traces(
         limit: int = Query(default=50, ge=1, le=500),
         incident_id: str | None = Query(default=None),
-    ) -> dict[str, Any]:
-        traces = tracer.store.list_traces(limit=limit, incident_id=incident_id)
-        return {"traces": traces, "count": len(traces)}
+    ) -> TraceListResponse:
+        traces = [
+            TraceSummaryItem.model_validate(t)
+            for t in tracer.store.list_traces(limit=limit, incident_id=incident_id)
+        ]
+        return TraceListResponse(traces=traces, count=len(traces))
 
     @app.get("/api/traces/{trace_id}")
     def get_trace_detail(trace_id: str) -> dict[str, Any]:
@@ -284,5 +437,24 @@ def create_app(
         if tree is None:
             raise HTTPException(status_code=404, detail=f"Trace {trace_id!r} not found.")
         return tree
+
+    # Optional same-origin SPA static hosting when `web/dist/index.html` is built
+    if has_web_ui:
+        assets_dir = resolved_web_dist / "assets"
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="web_assets")
+
+        index_html = resolved_web_dist / "index.html"
+
+        @app.get("/{full_path:path}", include_in_schema=False)
+        def serve_spa(full_path: str) -> FileResponse:
+            clean = full_path.lstrip("/")
+            if clean == "api" or clean.startswith(("api/", "media/")):
+                raise HTTPException(status_code=404, detail="Not Found")
+            if clean:
+                candidate = (resolved_web_dist / clean).resolve()
+                if candidate.is_relative_to(resolved_web_dist) and candidate.is_file():
+                    return FileResponse(candidate)
+            return FileResponse(index_html)
 
     return app

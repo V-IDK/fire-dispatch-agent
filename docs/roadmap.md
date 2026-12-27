@@ -10,8 +10,8 @@
 |---|---|
 | **Active Phase** | Completed v0.1 Baseline + Post-v0.1 Hardening & Simplification (Phases 0–4 + Timeline/Compaction/Audit/Cleanup Verified) |
 | **Completed Phases** | Phase 0, Phase 1, Phase 2, Phase 3, Phase 4 |
-| **Next Recommended Task** | Future Backlog — Optional speaker diarization plugin (`sherpa-onnx`) or frontend web UI consuming `/api/chat/stream` |
-| **Last Updated** | 2026-12-26 |
+| **Next Recommended Task** | Future Backlog — Optional speaker diarization plugin (`sherpa-onnx`) or map/GIS layer on the React Command Console |
+| **Last Updated** | 2026-12-27 |
 
 ---
 
@@ -93,5 +93,6 @@
 - [x] Pi-inspired append-only session tree compaction (`session_entries` + `active_leaf_id`), tool-output pruning, and branch-aware `/api/conversations/{id}/messages|tree|compact|branch` endpoints
 - [x] Full-repo P0/P1/P2 audit hardening (`initial.*` → 23-slot red lines, located-only evidence filtering, SQL domain-table allowlist, `A_v2` intake contract gate, multi-segment `state_version` progression, dynamic SQL time windows, and live streaming tool-prelude isolation)
 - [x] Full-repo simplification & legacy-layer retirement (scoped `A_v2` schema/contracts to `task_input` entry gate, removed internal code-to-code re-validation & post-commit replay self-check, retired legacy `chat_messages` table, `extraction_proposal.2` codec & `MessageTrimHook`, consolidated LLM/storage/command/API/CLI duplication)
+- [x] Live-mode API compatibility & real-API E2E verification/hardening (non-strict `json_schema` system prompt hints, DeepSeek/thinking in-turn `reasoning_content` preservation, OpenAI reasoning `max_completion_tokens`/`temperature` auto-adaptation, cross-origin embedding key isolation, embedding dead-endpoint circuit breaker + fail-fast connect, HTTP 200 error & stream 4xx body handling, inline `<think>` parsing, parallel tool-call index guard, extraction integer-slot & causal-cue repair diagnostics, advisory `missing_*` producer issues, deduplicated multi-source situation prefetch preserving all verbatim quotes, resilient tool dispatch, `BEGIN IMMEDIATE` SQLite concurrency, and FastAPI 502/504 mapping)
+- [x] React 19 + TypeScript + Vite Web UI (`web/`) served same-origin by FastAPI (`web/dist`), with 3-workspace layout (Command Console with POST-SSE streaming, ECharts, sortable CSV tables, Pi session-tree branching/compaction & multi-source Dossier; Intake Workbench with Unicode codepoint `[start:end]` transcript highlighting, 3-column admission view & `T001`/`T005` report; Trace Inspector waterfall) + FastAPI `/api/incidents`, `/api/fixtures`, `/media/{media_id}` & SPA static hosting
 - Optional local speaker diarization runtime plugin (e.g. `sherpa-onnx`) feeding `align_speaker_id` / `transcribe_audio_to_task_input`
-- Optional frontend web UI consuming `/api/chat/stream`

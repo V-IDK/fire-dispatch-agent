@@ -32,8 +32,13 @@ fda chat "这起警情现在被困人数核实了吗？报警人原话怎么说�
 fda chat "近三年明湖市火灾警情总体趋势如何？" --json
 fda chat --incident-id INC_SYN_2026_0001
 
-# 5. Start the unified FastAPI + SSE server
+# 5. Start the unified FastAPI + SSE server (automatically serves web/dist if built)
 fda serve --host 127.0.0.1 --port 8000
+
+# 5b. (Optional) Build or develop the React + TypeScript Web UI (Node >= 20)
+cd web && npm install && npm run build   # production SPA served at http://127.0.0.1:8000
+# or for hot-reload development alongside `fda serve`:
+# cd web && npm run dev                  # Vite dev server at http://127.0.0.1:5173
 
 # 6. Run the full offline test suite & linter
 pytest -v
@@ -151,9 +156,12 @@ flowchart LR
 
 | Method & Path | Description |
 |---|---|
-| `GET /health` | Health status, active mode (`offline` / `live`), version, and DB path |
-| `POST /api/intake` | Run full upstream intake (`task_input` → role guard → RAG → admission → `T001`/`T005` report) |
+| `GET /health` | Health status, active mode (`offline` / `live`), model, capabilities, and `web_ui_built` |
+| `GET /api/fixtures` | List synthetic 119 call fixtures (`GET /api/fixtures/{name}` returns full `task_input`) |
+| `POST /api/intake` | Run full upstream intake (`task_input` → role guard → RAG → admission → `T001`/`T005` report + 3-col `view`) |
+| `GET /api/incidents` | List sandbox & upstream incidents with multi-source summary counts |
 | `GET /api/incidents/{incident_id}` | Combined dossier: upstream 3-col view + initial report + sandbox incident + units + field updates + group chat |
+| `GET /media/{media_id}` | Offline-safe synthetic SVG preview card for sandbox group-chat media attachments |
 | `POST /api/chat/stream` | Async SSE stream emitting `thinking`, `progress`, token-level `answer` deltas, `complete` (with `trace_id`, `result_sets`, `charts`, `group_messages`, `upstream_context`), and `error` |
 | `POST /api/chat` | Synchronous JSON command Q&A endpoint (returns `trace_id`) |
 | `GET /api/conversations` | List persisted command conversations (filterable by `user_id`) |
