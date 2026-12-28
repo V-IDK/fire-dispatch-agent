@@ -3,7 +3,6 @@
 from fire_dispatch_agent.observability.tracer import (
     InMemoryTraceStore,
     JsonlSpanExporter,
-    OpenTelemetryBridge,
     SpanEvent,
     SpanExporter,
     SpanHandle,
@@ -11,6 +10,7 @@ from fire_dispatch_agent.observability.tracer import (
     SpanRecord,
     SpanStatus,
     Tracer,
+    build_trace_tree,
     build_tracer_from_settings,
     configure_tracer,
     get_current_span_id,
@@ -25,7 +25,6 @@ from fire_dispatch_agent.observability.tracer import (
 __all__ = [
     "InMemoryTraceStore",
     "JsonlSpanExporter",
-    "OpenTelemetryBridge",
     "SpanEvent",
     "SpanExporter",
     "SpanHandle",
@@ -33,6 +32,7 @@ __all__ = [
     "SpanRecord",
     "SpanStatus",
     "Tracer",
+    "build_trace_tree",
     "build_tracer_from_settings",
     "configure_tracer",
     "get_current_span_id",

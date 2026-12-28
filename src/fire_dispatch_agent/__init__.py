@@ -1,3 +1,3 @@
-"""Fire Dispatch Agent: Evidence-grounded firefighting dispatch & command AI agent."""
+"""Fire Dispatch Agent — end-to-end firefighting dispatch & command AI agent."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

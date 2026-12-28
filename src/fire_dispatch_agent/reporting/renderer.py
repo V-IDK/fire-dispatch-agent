@@ -1,4 +1,4 @@
-"""Initial report field projection, LLM/offline routing, T001/T005 rendering & persistence."""
+"""Initial report field projection, LLM T001/T005 routing, Markdown rendering & persistence."""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ from fire_dispatch_agent.reporting.verifier import (
 )
 from fire_dispatch_agent.storage.repository import StorageRepository
 
+_NULL_STR = {"anyOf": [{"type": "string"}, {"type": "null"}]}
 ROUTE_RESPONSE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
@@ -42,18 +43,18 @@ ROUTE_RESPONSE_SCHEMA: dict[str, Any] = {
                 "template_slots",
             ],
             "properties": {
-                "category_code": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                "category_code": _NULL_STR,
                 "template_id": {"type": "string", "enum": ["T001", "T005"]},
                 "evidence_fields": {"type": "array", "items": {"type": "string"}},
-                "district": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                "district": _NULL_STR,
                 "template_slots": {
                     "type": "object",
                     "additionalProperties": False,
                     "required": ["alarm_time", "command_note", "actual_arrival_time"],
                     "properties": {
-                        "alarm_time": {"anyOf": [{"type": "string"}, {"type": "null"}]},
-                        "command_note": {"anyOf": [{"type": "string"}, {"type": "null"}]},
-                        "actual_arrival_time": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        "alarm_time": _NULL_STR,
+                        "command_note": _NULL_STR,
+                        "actual_arrival_time": _NULL_STR,
                     },
                 },
             },
@@ -81,118 +82,100 @@ ROUTE_SYSTEM_PROMPT = (
 def _initial_records(
     view: dict[str, Any],
 ) -> Iterator[tuple[dict[str, Any], dict[str, dict[str, Any]], bool, bool]]:
-    sources = {entry["evidence_id"]: entry for entry in view["evidence"]}
-    reportable_uncertainties = {"epistemic_unresolved", "source_unknown"}
+    sources = {e["evidence_id"]: e for e in view["evidence"]}
     for fact in [*view["current_facts"], *view["unresolved_facts"]]:
         reasons = set(fact.get("unresolved_reasons", []))
-        if reasons <= reportable_uncertainties:
+        if reasons <= {"epistemic_unresolved", "source_unknown"}:
             yield fact, sources, bool(reasons), False
-    attribution_reasons = {"subject_evidence_after_operation", "producer_issue:role_unknown"}
     for row in view["pending_candidates"]:
         reasons = set(row["reasons"])
-        if row["decision"] == "pending" and reasons and reasons <= attribution_reasons:
-            yield (
-                row["candidate"],
-                {entry["temp_id"]: entry for entry in row["source_evidence"]},
-                True,
-                True,
-            )
+        if (
+            row["decision"] == "pending"
+            and reasons
+            and reasons <= {"subject_evidence_after_operation", "producer_issue:role_unknown"}
+        ):
+            yield row["candidate"], {e["temp_id"]: e for e in row["source_evidence"]}, True, True
 
 
 def build_automatic_initial_fields(
-    view: dict[str, Any],
-    task_input: dict[str, Any],
-    call_label: str | None = None,
+    view: dict[str, Any], task_input: dict[str, Any], call_label: str | None = None
 ) -> dict[str, Any]:
-    """Extract verified `initial.*` sections and pending verification checks from a 3-col view."""
-    fields: dict[str, dict[str, Any]] = {
-        key: {"status": "not_stated", "value": None, "evidence": []} for key, _ in INITIAL_FIELDS
-    }
-    observations: dict[str, list[tuple[Any, str, list[dict[str, Any]], bool]]] = {
-        key: [] for key in fields
-    }
+    """Extract grounded `initial.*` sections and pending verification checks from a 3-col view."""
+    fields = {k: {"status": "not_stated", "value": None, "evidence": []} for k, _ in INITIAL_FIELDS}
+    obs: dict[str, list[tuple[Any, str, list[dict[str, Any]], bool]]] = {k: [] for k in fields}
 
-    for fact, sources, pending_attribution, pending_candidate in _initial_records(view):
-        relation = fact.get("relation", "")
-        if not relation.startswith(REPORT_RELATION_PREFIX):
+    for fact, sources, pending_attr, pending_cand in _initial_records(view):
+        rel = fact.get("relation", "")
+        if not rel.startswith(REPORT_RELATION_PREFIX):
             continue
-        key = relation.removeprefix(REPORT_RELATION_PREFIX)
-        if key not in fields or fact.get("speech_act") not in {"statement", "answer"}:
+        key = rel.removeprefix(REPORT_RELATION_PREFIX)
+        if key not in fields or fact.get("normalization_basis", {}).get("kind") != "literal":
             continue
-        if fact.get("normalization_basis", {}).get("kind") != "literal" or not fact.get(
-            "evidence_refs"
-        ):
+        evs = [sources[r] for r in fact.get("evidence_refs", []) if r in sources]
+        if not evs:
             continue
 
-        located_evidences = [
-            ev
-            for ref in fact["evidence_refs"]
-            if (ev := sources.get(ref)) is not None and ev.get("location_status") == "located"
-        ]
-        if not located_evidences:
-            continue
-
-        value = fact.get("proposed_value")
+        val = fact.get("proposed_value")
         if key in COUNT_FIELDS:
-            if pending_candidate or fact.get("polarity") != "positive":
+            if pending_cand or fact.get("polarity") != "positive":
                 continue
-            supporting_ev = next(
-                (ev for ev in located_evidences if count_supported(value, ev["quote"])), None
-            )
+            support = next((ev for ev in evs if count_supported(val, ev["quote"])), None)
         else:
-            if not isinstance(value, str) or not value.strip():
+            if not isinstance(val, str) or not val.strip():
                 continue
-            supporting_ev = next((ev for ev in located_evidences if value in ev["quote"]), None)
-        if supporting_ev is None:
+            support = next((ev for ev in evs if val in ev["quote"]), None)
+        if support is None:
             continue
 
-        citations = [
+        cits = [
             {
-                "turn_id": ev["turn_id"],
-                "start": ev["start"],
-                "end": ev["end"],
-                "quote": ev["quote"],
-                "role": ev["source_kind"],
+                "turn_id": e["turn_id"],
+                "start": e["start"],
+                "end": e["end"],
+                "quote": e["quote"],
+                "role": e["source_kind"],
             }
-            for ev in located_evidences
+            for e in evs
         ]
-        uncertain = pending_attribution or fact.get("epistemic") in {"estimated", "uncertain"}
-        observations[key].append((value, supporting_ev["source_kind"], citations, uncertain))
+        uncertain = pending_attr or fact.get("epistemic") in {"estimated", "uncertain"}
+        obs[key].append((val, support["source_kind"], cits, uncertain))
 
     role_prefix = {"caller": "来电人称", "dispatcher": "接警员称", "third_party": "第三方称"}
-    for key, records in observations.items():
+    for key, records in obs.items():
         if not records:
             continue
         ev_list: list[dict[str, Any]] = []
-        seen_cits: set[tuple[str, int, int]] = set()
+        seen: set[tuple[str, int, int]] = set()
         for row in records:
             for cit in row[2]:
                 sig = (cit["turn_id"], cit["start"], cit["end"])
-                if sig not in seen_cits:
-                    seen_cits.add(sig)
+                if sig not in seen:
+                    seen.add(sig)
                     ev_list.append(cit)
-        uncertain = any(row[3] for row in records)
+        uncertain = any(r[3] for r in records)
         if key in COUNT_FIELDS:
-            values = {row[0] for row in records}
-            value = next(iter(values)) if len(values) == 1 else None
-            uncertain |= value is None
+            vals = {r[0] for r in records}
+            val = next(iter(vals)) if len(vals) == 1 else None
+            uncertain |= val is None
         else:
-            phrases = dict.fromkeys(
-                f"{role_prefix.get(role, '通话中称')}「{val}」" for val, role, _, _ in records
+            val = "。".join(
+                dict.fromkeys(
+                    f"{role_prefix.get(role, '通话中称')}「{v}」" for v, role, _, _ in records
+                )
             )
-            value = "。".join(phrases)
         fields[key] = {
             "status": "uncertain" if uncertain else "reported",
-            "value": value,
+            "value": val,
             "evidence": ev_list,
         }
 
-    held = [row["candidate"] for row in view["pending_candidates"]] + view["disputed_facts"]
-    held_relations = {row.get("relation") for row in held}
+    held_rels = {r["candidate"].get("relation") for r in view["pending_candidates"]} | {
+        f.get("relation") for f in view["disputed_facts"]
+    }
     checks = [
         f"核实{label}的未决信息。"
         for key, label in INITIAL_FIELDS
-        if fields[key]["status"] == "uncertain" or (REPORT_RELATION_PREFIX + key) in held_relations
+        if fields[key]["status"] == "uncertain" or (REPORT_RELATION_PREFIX + key) in held_rels
     ]
     if fields["trapped_count"]["status"] == "not_stated":
         checks.append("核实现场是否有人被困及具体人数（通话未明确）。")
@@ -205,19 +188,15 @@ def build_automatic_initial_fields(
         "case_ref": task_input["case"],
         "fields": fields,
         "review_checks": list(dict.fromkeys(checks)),
-        "semantic_validation": "not_performed",
     }
 
 
-def route_initial_report(
-    plan: dict[str, Any],
-    llm_client: LLMClient,
-) -> dict[str, Any]:
-    """Determine incident category, T001/T005 template, district, and verified slots."""
+def route_initial_report(plan: dict[str, Any], llm_client: LLMClient) -> dict[str, Any]:
+    """Determine incident category, T001/T005 template, district, and verified slots via LLM."""
     facts = {
-        key: {"value": field["value"], "status": field["status"]}
-        for key, field in plan["fields"].items()
-        if field["value"] is not None
+        k: {"value": f["value"], "status": f["status"]}
+        for k, f in plan["fields"].items()
+        if f["value"] is not None
     }
     if not facts:
         return {
@@ -230,37 +209,22 @@ def route_initial_report(
             "status": "unknown",
         }
 
-    route_ctx = {
-        "facts": facts,
-        "categories": INCIDENT_CATEGORIES,
-        "templates": list(REPORT_TEMPLATES),
-    }
-    messages = [
-        {"role": "system", "content": ROUTE_SYSTEM_PROMPT},
-        {
-            "role": "user",
-            "content": json.dumps({"task": ROUTE_REQUEST, **route_ctx}, ensure_ascii=False),
-        },
-    ]
-    captured: list[dict[str, Any]] = []
-
-    def _validate_once(res: Any) -> None:
-        captured[:] = [validate_route(res["initial_route"], route_ctx)]
-
-    parsed = llm_client.complete_json(
-        messages,
+    ctx = {"facts": facts, "categories": INCIDENT_CATEGORIES, "templates": list(REPORT_TEMPLATES)}
+    route = llm_client.complete_json(
+        [
+            {"role": "system", "content": ROUTE_SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": json.dumps({"task": ROUTE_REQUEST, **ctx}, ensure_ascii=False),
+            },
+        ],
         stage="initial_report_route",
         json_schema=ROUTE_RESPONSE_SCHEMA,
-        metadata={
-            "call_id": plan["case_ref"].get("call_id"),
-            "incident_id": plan["case_ref"].get("incident_id"),
-        },
-        post_validator=_validate_once,
+        post_validator=lambda res: validate_route(res["initial_route"], ctx),
     )
-    route = captured[0] if captured else validate_route(parsed["initial_route"], route_ctx)
-    category = route["category_code"]
-    name = "疑似火情" if category == "10000" else INCIDENT_CATEGORIES.get(category or "", "待核")
-    return {**route, "category_name": name, "status": "preliminary" if category else "unknown"}
+    cat = route["category_code"]
+    name = "疑似火情" if cat == "10000" else INCIDENT_CATEGORIES.get(cat or "", "待核")
+    return {**route, "category_name": name, "status": "preliminary" if cat else "unknown"}
 
 
 def render_initial_report(plan: dict[str, Any]) -> str:
@@ -268,9 +232,8 @@ def render_initial_report(plan: dict[str, Any]) -> str:
     routing = plan.get("routing")
     title = "警情初报底稿"
     if routing and routing["category_code"]:
-        area = routing["district"] or ""
         suffix = "警情报告底稿" if routing["template_id"] == "T005" else "初报底稿"
-        title = f"{area}{routing['category_name']}{suffix}"
+        title = f"{routing['district'] or ''}{routing['category_name']}{suffix}"
 
     lines = [
         f"# {title}",
@@ -292,39 +255,38 @@ def render_initial_report(plan: dict[str, Any]) -> str:
     if routing:
         add_row("警情编号", plan["case_ref"].get("police_number") or "未取得")
         add_row("行政区", routing["district"] or "待核")
-        category = routing["category_name"]
-        add_row("警情类型", f"{category}（初判）" if routing["category_code"] else category)
+        cat = routing["category_name"]
+        add_row("警情类型", f"{cat}（初判）" if routing["category_code"] else cat)
         add_row("报告模板", routing["template_id"])
         if routing["template_id"] == "T001":
             slots = routing["template_slots"]
-            for key, label in (
+            for k, lbl in (
                 ("alarm_time", "报警时间"),
                 ("command_note", "全勤指挥部说明"),
                 ("actual_arrival_time", "实际到场时间"),
             ):
-                add_row(label, slots[key] or "未取得")
+                add_row(lbl, slots[k] or "未取得")
 
     for key, label in INITIAL_FIELDS:
-        row_label = label
-        if routing:
-            if key == "location":
-                row_label = "详细地址" if routing["template_id"] == "T001" else "事件地址"
-            elif key == "incident" and routing["template_id"] == "T005":
-                row_label = "事件性质与描述"
-        field = plan["fields"][key]
-        if field["status"] == "not_stated":
-            value: Any = "未取得明确人数" if key in COUNT_FIELDS else "未取得可填写信息"
+        if routing and key == "location":
+            label = "详细地址" if routing["template_id"] == "T001" else "事件地址"
+        elif routing and key == "incident" and routing["template_id"] == "T005":
+            label = "事件性质与描述"
+        f = plan["fields"][key]
+        if f["status"] == "not_stated":
+            val: Any = "未取得明确人数" if key in COUNT_FIELDS else "未取得可填写信息"
         else:
-            value = field["value"]
-            if key in COUNT_FIELDS:
-                value = f"{value} 人" if value is not None else "具体人数待核"
-            if field["status"] == "uncertain":
-                value = str(value).removesuffix("。") + "（待核）"
-        add_row(row_label, value)
+            val = (
+                f"{f['value']} 人"
+                if (key in COUNT_FIELDS and f["value"] is not None)
+                else ("具体人数待核" if key in COUNT_FIELDS else f["value"])
+            )
+            if f["status"] == "uncertain":
+                val = str(val).removesuffix("。") + "（待核）"
+        add_row(label, val)
 
     if plan["review_checks"]:
-        lines.extend(["", "## 重点待核", ""])
-        lines.extend(f"- {check}" for check in plan["review_checks"])
+        lines.extend(["", "## 重点待核", "", *(f"- {c}" for c in plan["review_checks"])])
     lines.append("")
     return "\n".join(lines)
 
@@ -339,7 +301,6 @@ def generate_and_persist_initial_report(
     call_label: str | None = None,
     handoff_status: str = "ready_for_report",
 ) -> dict[str, Any]:
-    """Build automatic fields, route T001/T005, render Markdown, and persist under `incident_id`."""
     plan = build_automatic_initial_fields(view, task_input, call_label=call_label)
     routing = route_initial_report(plan, llm_client)
     plan["routing"] = routing
@@ -361,7 +322,7 @@ def generate_and_persist_initial_report(
         fact_plan=plan,
         review_checks=plan["review_checks"],
     )
-    report_payload = {
+    payload = {
         "report_id": report_id,
         "incident_id": case["incident_id"],
         "call_id": case["call_id"],
@@ -376,9 +337,6 @@ def generate_and_persist_initial_report(
         "markdown": markdown,
     }
     storage.upsert_incident_from_upstream(
-        incident_id=case["incident_id"],
-        call_id=case["call_id"],
-        view=view,
-        report=report_payload,
+        incident_id=case["incident_id"], call_id=case["call_id"], view=view, report=payload
     )
-    return report_payload
+    return payload

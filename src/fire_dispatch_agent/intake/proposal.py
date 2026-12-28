@@ -1,13 +1,12 @@
-"""Single-pass knowledge-augmented proposal compiler (`extract_rows.1` -> `extraction_proposal.1`).
+"""Single-pass LLM proposal compiler (`extract_rows.1` -> admission proposal).
 
-Validates the LLM's `extract_rows.1` output once at the boundary, quarantines operations that
-erroneously target observation-only rows, binds `source_kind` strictly to registered turn roles,
-verifies knowledge rule references & causal turn ordering, and emits `extraction_proposal.1`.
+Validates the LLM's `extract_rows.1` output once at the boundary, quarantines operations
+targeting observation-only rows, verifies knowledge refs/integer slots/causal turns, and
+materializes whole-turn evidence directly from `task_input["turns"]`.
 """
 
 from __future__ import annotations
 
-import json
 from copy import deepcopy
 from typing import Any
 
@@ -16,11 +15,11 @@ from jsonschema import ValidationError
 from fire_dispatch_agent.json_utils import StrictValidator, strict_json_loads
 
 
-def _obj(properties: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
+def _obj(props: dict[str, Any]) -> dict[str, Any]:
     return {
         "type": "object",
-        "properties": properties,
-        "required": list(properties) if required is None else required,
+        "properties": props,
+        "required": list(props),
         "additionalProperties": False,
     }
 
@@ -35,22 +34,11 @@ def _arr(item: dict[str, Any], maximum: int = 100, minimum: int = 0) -> dict[str
     }
 
 
-TEXT = {"type": "string", "minLength": 1, "maxLength": 4000}
-IDENTIFIER = {"type": "string", "pattern": r"^[A-Za-z][A-Za-z0-9_.:-]{0,127}$"}
-VALUE = {
+_TEXT = {"type": "string", "minLength": 1, "maxLength": 4000}
+_ID = {"type": "string", "pattern": r"^[A-Za-z][A-Za-z0-9_.:-]{0,127}$"}
+_NON_NULL = {
     "anyOf": [
-        {"type": "null"},
-        TEXT,
-        {"type": "integer"},
-        {"type": "number"},
-        {"type": "boolean"},
-        {"type": "object"},
-        {"type": "array"},
-    ]
-}
-NON_NULL_VALUE = {
-    "anyOf": [
-        TEXT,
+        _TEXT,
         {"type": "number"},
         {"type": "integer"},
         {"type": "boolean"},
@@ -58,113 +46,99 @@ NON_NULL_VALUE = {
         {"type": "array"},
     ]
 }
+_ANY_VAL = {"anyOf": [{"type": "null"}, *_NON_NULL["anyOf"]]}
 
 
 def build_rows_schema() -> dict[str, Any]:
-    """Construct the strict `extract_rows.1` JSON Schema using `$defs` to keep prompts compact."""
-    id_ref = {"$ref": "#/$defs/id"}
-    text_ref = {"$ref": "#/$defs/text"}
-    null_id_ref = {"$ref": "#/$defs/null_id"}
-    null_text_ref = {"$ref": "#/$defs/null_text"}
+    """Construct the `$defs`-compact `extract_rows.1` JSON Schema."""
+    id_ref, text_ref = {"$ref": "#/$defs/id"}, {"$ref": "#/$defs/text"}
+    null_id, null_text = {"$ref": "#/$defs/null_id"}, {"$ref": "#/$defs/null_text"}
 
-    claim_base = _obj(
+    base_claim = _obj(
         {
             "key": id_ref,
-            "subject_key": null_id_ref,
-            "relation": null_text_ref,
-            "scope": null_text_ref,
+            "subject_key": null_id,
+            "relation": null_text,
+            "scope": null_text,
             "value_proposal": {"$ref": "#/$defs/value_proposal"},
-            "unit": null_text_ref,
+            "unit": null_text,
             "normalization_candidates": _arr({"$ref": "#/$defs/alternative"}),
             "knowledge_rule_refs": {"$ref": "#/$defs/text_list"},
-            "polarity": {"$ref": "#/$defs/polarity"},
-            "epistemic": {"$ref": "#/$defs/epistemic"},
-            "speech_act": {"$ref": "#/$defs/speech_act"},
-            "source_kind": {"$ref": "#/$defs/source_kind"},
-            "source_context": null_text_ref,
-            "time_text": null_text_ref,
+            "polarity": {"enum": ["positive", "negative", "undetermined"]},
+            "epistemic": {"enum": ["asserted", "estimated", "uncertain", "explicit_unknown"]},
+            "speech_act": {
+                "enum": ["statement", "answer", "question", "hypothesis", "instruction"]
+            },
+            "source_kind": {"enum": ["caller", "dispatcher", "third_party", "system", "unknown"]},
+            "source_context": null_text,
+            "time_text": null_text,
             "context_required": {"type": "boolean"},
-            "evidence_turn_ids": {"$ref": "#/$defs/ev_ids_req"},
+            "evidence_turn_ids": {"$ref": "#/$defs/ev_req"},
         }
     )
 
-    full = deepcopy(claim_base)
-    full["properties"]["subject_key"] = id_ref
-    full["properties"]["relation"] = text_ref
+    def _claim(**overrides: Any) -> dict[str, Any]:
+        c = deepcopy(base_claim)
+        c["properties"].update(overrides)
+        return c
 
-    factual = deepcopy(full)
-    factual["properties"]["speech_act"] = {"$ref": "#/$defs/factual_act"}
-
-    replacement = deepcopy(claim_base)
-    replacement["properties"]["speech_act"] = {"$ref": "#/$defs/factual_act"}
-    for key in ("subject_key", "relation", "scope"):
-        replacement["properties"][key] = {"type": "null"}
-
-    timed = deepcopy(replacement)
-    timed["properties"]["time_text"] = text_ref
-
-    def op_variant(
-        kind: str, count: int, time_rel: str, cue_required: bool = True
-    ) -> dict[str, Any]:
-        target_ref = (
-            {"$ref": "#/$defs/tgt_2plus"}
-            if kind == "LINK_CONFLICT"
-            else ({"$ref": "#/$defs/tgt_1"} if count == 1 else {"$ref": "#/$defs/tgt_0"})
-        )
-        ev_ref = (
-            {"$ref": "#/$defs/ev_ids_empty"}
-            if kind == "ADD"
-            else (
-                {"$ref": "#/$defs/ev_ids_req"}
-                if cue_required
-                else {"$ref": "#/$defs/ev_ids_opt"}
-            )
-        )
+    def _op(kind: str, tgt_ref: str, ev_ref: str, time_rel: str) -> dict[str, Any]:
         return _obj(
             {
                 "operation_type": {"const": kind},
-                "target_claim_keys": target_ref,
-                "evidence_turn_ids": ev_ref,
+                "target_claim_keys": {"$ref": f"#/$defs/{tgt_ref}"},
+                "evidence_turn_ids": {"$ref": f"#/$defs/{ev_ref}"},
                 "time_relation": {"const": time_rel},
-                "reason": text_ref if kind == "NO_OP" else null_text_ref,
+                "reason": text_ref if kind == "NO_OP" else null_text,
             }
         )
 
+    factual_act = {"enum": ["statement", "answer"]}
     alternatives = [
         _obj({"claim": {"$ref": "#/$defs/claim_full"}, "operation": {"type": "null"}}),
         _obj(
             {
                 "claim": {"$ref": "#/$defs/claim_factual"},
-                "operation": op_variant("ADD", 0, "not_applicable", False),
+                "operation": _op("ADD", "tgt_0", "ev_empty", "not_applicable"),
             }
         ),
         _obj(
             {
-                "claim": {"$ref": "#/$defs/claim_replacement"},
-                "operation": op_variant("CORRECT", 1, "same_scope"),
+                "claim": {"$ref": "#/$defs/claim_repl"},
+                "operation": _op("CORRECT", "tgt_1", "ev_req", "same_scope"),
             }
         ),
         _obj(
             {
                 "claim": {"$ref": "#/$defs/claim_timed"},
-                "operation": op_variant("UPDATE_EVENT_STATE", 1, "later_state"),
+                "operation": _op("UPDATE_EVENT_STATE", "tgt_1", "ev_req", "later_state"),
+            }
+        ),
+        _obj(
+            {
+                "claim": {"type": "null"},
+                "operation": _op("CONFIRM", "tgt_1", "ev_req", "not_applicable"),
+            }
+        ),
+        _obj(
+            {
+                "claim": {"type": "null"},
+                "operation": _op("RETRACT", "tgt_1", "ev_req", "not_applicable"),
+            }
+        ),
+        _obj(
+            {
+                "claim": {"type": "null"},
+                "operation": _op("LINK_CONFLICT", "tgt_2p", "ev_req", "same_scope"),
+            }
+        ),
+        _obj(
+            {
+                "claim": {"type": "null"},
+                "operation": _op("NO_OP", "tgt_0", "ev_opt", "not_applicable"),
             }
         ),
     ]
-    for kind, count, time_rel in (
-        ("CONFIRM", 1, "not_applicable"),
-        ("RETRACT", 1, "not_applicable"),
-        ("LINK_CONFLICT", 2, "same_scope"),
-        ("NO_OP", 0, "not_applicable"),
-    ):
-        alternatives.append(
-            _obj(
-                {
-                    "claim": {"type": "null"},
-                    "operation": op_variant(kind, count, time_rel, kind != "NO_OP"),
-                }
-            )
-        )
 
     schema = _obj(
         {
@@ -175,8 +149,8 @@ def build_rows_schema() -> dict[str, Any]:
                         "key": id_ref,
                         "subject_type": text_ref,
                         "label": text_ref,
-                        "parent_key": null_id_ref,
-                        "evidence_turn_ids": {"$ref": "#/$defs/ev_ids_opt"},
+                        "parent_key": null_id,
+                        "evidence_turn_ids": {"$ref": "#/$defs/ev_opt"},
                     }
                 )
             ),
@@ -193,12 +167,7 @@ def build_rows_schema() -> dict[str, Any]:
                         "code": text_ref,
                         "description": text_ref,
                         "refs": _arr(
-                            {
-                                "anyOf": [
-                                    _obj({"claim_key": id_ref}),
-                                    _obj({"subject_key": id_ref}),
-                                ]
-                            }
+                            {"anyOf": [_obj({"claim_key": id_ref}), _obj({"subject_key": id_ref})]}
                         ),
                     }
                 )
@@ -206,28 +175,23 @@ def build_rows_schema() -> dict[str, Any]:
         }
     )
     schema["$defs"] = {
-        "id": deepcopy(IDENTIFIER),
-        "text": deepcopy(TEXT),
+        "id": _ID,
+        "text": _TEXT,
         "null_id": {"anyOf": [id_ref, {"type": "null"}]},
         "null_text": {"anyOf": [text_ref, {"type": "null"}]},
         "text_list": _arr(text_ref),
-        "ev_ids_req": _arr(id_ref, 200, 1),
-        "ev_ids_opt": _arr(id_ref, 200, 0),
-        "ev_ids_empty": _arr(id_ref, 0, 0),
+        "ev_req": _arr(id_ref, 200, 1),
+        "ev_opt": _arr(id_ref, 200, 0),
+        "ev_empty": _arr(id_ref, 0, 0),
         "tgt_0": _arr(id_ref, 0, 0),
         "tgt_1": _arr(id_ref, 1, 1),
-        "tgt_2plus": _arr(id_ref, 100, 2),
-        "polarity": {"enum": ["positive", "negative", "undetermined"]},
-        "epistemic": {"enum": ["asserted", "estimated", "uncertain", "explicit_unknown"]},
-        "speech_act": {"enum": ["statement", "answer", "question", "hypothesis", "instruction"]},
-        "factual_act": {"enum": ["statement", "answer"]},
-        "source_kind": {"enum": ["caller", "dispatcher", "third_party", "system", "unknown"]},
+        "tgt_2p": _arr(id_ref, 100, 2),
         "value_proposal": {
             "anyOf": [
                 {"type": "null"},
                 _obj(
                     {
-                        "value": deepcopy(NON_NULL_VALUE),
+                        "value": _NON_NULL,
                         "basis": {
                             "anyOf": [
                                 _obj(
@@ -252,16 +216,27 @@ def build_rows_schema() -> dict[str, Any]:
         },
         "alternative": _obj(
             {
-                "value": deepcopy(VALUE),
+                "value": _ANY_VAL,
                 "status": {"const": "unresolved_candidate"},
                 "knowledge_rule_refs": {"$ref": "#/$defs/text_list"},
-                "explanation": null_text_ref,
+                "explanation": null_text,
             }
         ),
-        "claim_full": full,
-        "claim_factual": factual,
-        "claim_replacement": replacement,
-        "claim_timed": timed,
+        "claim_full": _claim(subject_key=id_ref, relation=text_ref),
+        "claim_factual": _claim(subject_key=id_ref, relation=text_ref, speech_act=factual_act),
+        "claim_repl": _claim(
+            subject_key={"type": "null"},
+            relation={"type": "null"},
+            scope={"type": "null"},
+            speech_act=factual_act,
+        ),
+        "claim_timed": _claim(
+            subject_key={"type": "null"},
+            relation={"type": "null"},
+            scope={"type": "null"},
+            speech_act=factual_act,
+            time_text=text_ref,
+        ),
     }
     return schema
 
@@ -299,8 +274,7 @@ EXTRACTION_SYSTEM_PROMPT = (
     "严禁填 '2人' 或原句字符串；不确定如“好像有2个人”设 epistemic='uncertain'；未提及不要抽取）。\n"
     "   - 预计到达（如“几分钟就到”）须设 epistemic='estimated'，绝不当作已到场。\n"
     "6. 顶层 issues 默认填 []；仅在整通对话无可抽取内容时填 NO_EXTRACTABLE_CONTENT。"
-    "严禁将“未提及受伤人数/联系方式/到场时间”等正常缺失字段写入 issues"
-    "（缺失字段由下游自动生成《重点待核》，写入 issues 会误拦其他事实准入）。"
+    "严禁将“未提及受伤人数/联系方式/到场时间”等正常缺失字段写入 issues。"
 )
 
 _INTEGER_SLOT_RELATIONS = frozenset(
@@ -322,31 +296,28 @@ _INTEGER_SLOT_RELATIONS = frozenset(
 )
 
 
-def _no_cycles(graph: dict[str, list[str]], label: str) -> None:
-    done: set[str] = set()
-    visiting: set[str] = set()
+def _check_acyclic(parents: dict[str, str | None]) -> None:
+    done, visiting = set(), set()
 
     def visit(node: str) -> None:
         if node in visiting:
-            raise ValueError(f"{label}: cycle")
+            raise ValueError(f"subject parent cycle at {node}")
         if node in done:
             return
         visiting.add(node)
-        for target in graph.get(node, []):
-            visit(target)
+        if (parent := parents.get(node)) is not None:
+            visit(parent)
         visiting.remove(node)
         done.add(node)
 
-    for node in graph:
-        visit(node)
+    for k in parents:
+        visit(k)
 
 
 def prepare_extraction_input(
-    task_input: dict[str, Any],
-    knowledge_json: dict[str, Any],
+    task_input: dict[str, Any], knowledge_json: dict[str, Any]
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Build `(model_view, compile_context)` for `extract_rows.1` extraction."""
-    turn_ids = [turn["turn_id"] for turn in task_input["turns"]]
+    turn_ids = [t["turn_id"] for t in task_input["turns"]]
     view = {
         "view_version": "extract_model_view.5",
         "input_mode": "whole_call",
@@ -354,49 +325,45 @@ def prepare_extraction_input(
         "knowledge": knowledge_json,
         "current_delta_turn_ids": turn_ids,
     }
-    context = {
+    ctx = {
         "case": task_input["case"],
         "turns": task_input["turns"],
         "delta_turn_ids": turn_ids,
         "knowledge": knowledge_json,
     }
-    return view, context
+    return view, ctx
 
 
 def quarantine_observation_targets(
     model: dict[str, Any],
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Keep valid rows while holding operations that erroneously target observation-only rows."""
-    kept: list[dict[str, Any]] = []
-    rejected: list[dict[str, Any]] = []
-    target_issues: list[dict[str, Any]] = []
-    claimed: set[str] = set()
-    produced: set[str] = set()
-    observed: set[str] = set()
+    """Hold operations that mistakenly target observation-only rows while keeping valid rows."""
+    kept, rejected, target_issues = [], [], []
+    claimed, produced, observed = set(), set(), set()
 
-    for index, item in enumerate(model["items"], 1):
-        claim, operation = item["claim"], item["operation"]
+    for idx, item in enumerate(model["items"], 1):
+        claim, op = item["claim"], item["operation"]
         key = claim["key"] if claim is not None else None
         if key is not None:
             if key in claimed:
                 raise ValueError(f"duplicate row claim key: {key}")
             claimed.add(key)
-        if operation is None:
+        if op is None:
             if key is not None:
                 observed.add(key)
         else:
-            invalid = set(operation["target_claim_keys"]) - produced
+            invalid = set(op["target_claim_keys"]) - produced
             if invalid:
                 if not invalid <= observed:
                     raise ValueError(
                         "row operation target must be an explicitly produced earlier row"
                     )
-                rejected.append({"row": index, "item": deepcopy(item)})
+                rejected.append({"row": idx, "item": deepcopy(item)})
                 target_issues.append(
                     {
                         "code": "OPERATION_TARGET_IS_OBSERVATION",
                         "description": (
-                            f"Row {index} {operation['operation_type']} held (observation target)."
+                            f"Row {idx} {op['operation_type']} held (observation target)."
                         ),
                         "refs": [{"claim_key": t} for t in sorted(invalid)],
                     }
@@ -406,14 +373,11 @@ def quarantine_observation_targets(
                 produced.add(key)
         kept.append(item)
 
-    held_keys = {
-        entry["item"]["claim"]["key"] for entry in rejected if entry["item"]["claim"] is not None
-    }
+    held = {e["item"]["claim"]["key"] for e in rejected if e["item"]["claim"] is not None}
     issues = [
-        {**issue, "refs": refs}
-        for issue in model["issues"]
-        if (refs := [r for r in issue["refs"] if r.get("claim_key") not in held_keys])
-        or not issue["refs"]
+        {**i, "refs": refs}
+        for i in model["issues"]
+        if (refs := [r for r in i["refs"] if r.get("claim_key") not in held]) or not i["refs"]
     ]
     return {**model, "items": kept, "issues": issues + target_issues}, rejected
 
@@ -424,7 +388,7 @@ def compile_extract_rows(
     *,
     validate_schema: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Compile LLM `extract_rows.1` output directly into `extraction_proposal.1` + audit."""
+    """Validate LLM `extract_rows.1` once at the boundary and compile into admission proposal."""
     parsed = strict_json_loads(rows_payload) if isinstance(rows_payload, str) else rows_payload
     if validate_schema:
         try:
@@ -434,8 +398,7 @@ def compile_extract_rows(
 
     cleaned, quarantined = quarantine_observation_targets(parsed)
     turns = {t["turn_id"]: t for t in context["turns"]}
-    delta = set(context["delta_turn_ids"])
-    max_delta_turn = max(turns[tid]["turn_index"] for tid in delta)
+    max_delta_turn = max(turns[tid]["turn_index"] for tid in context["delta_turn_ids"])
     rules = {r["rule_id"] for r in context["knowledge"]["policy_rules"]}
 
     def _check_rules(refs: list[str]) -> None:
@@ -444,11 +407,11 @@ def compile_extract_rows(
 
     counters = {"s": 0, "e": 0, "c": 0, "o": 0}
 
-    def allocate(kind: str) -> str:
+    def alloc(kind: str) -> str:
         counters[kind] += 1
         return f"open1_{kind}_{counters[kind]:04d}"
 
-    evidence_ids: dict[str, str] = {}
+    ev_ids: dict[str, str] = {}
     evidence_list: list[dict[str, Any]] = []
 
     def ev_refs(turn_ids: list[str]) -> list[str]:
@@ -456,106 +419,80 @@ def compile_extract_rows(
         for tid in turn_ids:
             if tid not in turns:
                 raise ValueError(f"unknown source turn_id: {tid}")
-            if tid not in evidence_ids:
+            if tid not in ev_ids:
                 turn = turns[tid]
                 text = turn["text"]
-                if not text or len(text) > 4000:
-                    raise ValueError("whole-segment evidence empty or exceeds 4000 codepoints")
-                eid = allocate("e")
-                evidence_ids[tid] = eid
-                end = len(text)
+                eid = alloc("e")
+                ev_ids[tid] = eid
                 evidence_list.append(
                     {
                         "temp_id": eid,
                         "turn_id": tid,
                         "quote": text,
                         "start": 0,
-                        "end": end,
+                        "end": len(text),
                         "location_status": "located",
-                        "match_spans": [{"start": 0, "end": end}],
                         "turn_index": turn["turn_index"],
                         "source_kind": turn["role"],
-                        "coordinate_system": "unicode_codepoint",
                     }
                 )
-            refs.append(evidence_ids[tid])
+            refs.append(ev_ids[tid])
         return refs
 
     # 1. Subjects
     subjects_by_key: dict[str, dict[str, Any]] = {}
     subject_ids: dict[str, str] = {}
     for subj in cleaned["subjects"]:
-        key = subj["key"]
-        if key in subjects_by_key:
-            raise ValueError(f"duplicate subject key: {key}")
-        subjects_by_key[key] = subj
-        subject_ids[key] = allocate("s")
-
+        k = subj["key"]
+        if k in subjects_by_key:
+            raise ValueError(f"duplicate subject key: {k}")
+        subjects_by_key[k] = subj
+        subject_ids[k] = alloc("s")
     for subj in subjects_by_key.values():
-        parent = subj["parent_key"]
-        if parent is not None and parent not in subjects_by_key:
-            raise ValueError(f"unknown parent subject: {parent}")
-    _no_cycles(
-        {
-            k: [s["parent_key"]] if s["parent_key"] is not None else []
-            for k, s in subjects_by_key.items()
-        },
-        "subject parent",
-    )
+        if subj["parent_key"] is not None and subj["parent_key"] not in subjects_by_key:
+            raise ValueError(f"unknown parent subject: {subj['parent_key']}")
+    _check_acyclic({k: s["parent_key"] for k, s in subjects_by_key.items()})
 
     out_subjects = [
         {
-            "temp_id": subject_ids[key],
-            "subject_type": subj["subject_type"],
-            "label": subj["label"],
-            "parent_ref": None if subj["parent_key"] is None else subject_ids[subj["parent_key"]],
-            "evidence_refs": ev_refs(subj["evidence_turn_ids"]),
-            "proposal_status": "proposed",
+            "temp_id": subject_ids[k],
+            "subject_type": s["subject_type"],
+            "label": s["label"],
+            "parent_ref": None if s["parent_key"] is None else subject_ids[s["parent_key"]],
+            "evidence_refs": ev_refs(s["evidence_turn_ids"]),
         }
-        for key, subj in subjects_by_key.items()
+        for k, s in subjects_by_key.items()
     ]
 
-    # 2. Claims & Operations (items are already forward-ordered by quarantine_observation_targets)
+    # 2. Claims & Operations
     claim_ids: dict[str, str] = {}
     claim_identities: dict[str, dict[str, Any]] = {}
-    claim_observed_turn: dict[str, int] = {}
-    creators: dict[str, str] = {}  # claim_key -> op_temp_id
-    op_sources: dict[str, list[str]] = {}  # op_temp_id -> closure of turn_ids
-    op_observed_turn: dict[str, int] = {}
+    claim_obs_turn: dict[str, int] = {}
+    creators: dict[str, str] = {}
+    op_sources: dict[str, list[str]] = {}
     out_candidates: list[dict[str, Any]] = []
     out_operations: list[dict[str, Any]] = []
-    notes: list[dict[str, Any]] = []
-
-    def note(code: str, description: str, refs: list[str]) -> None:
-        notes.append({"code": code, "description": description, "refs": refs})
 
     for item in cleaned["items"]:
         claim, op = item["claim"], item["operation"]
         cand_id: str | None = None
-        cand_turn_ids: list[str] = []
+        cand_tids: list[str] = []
 
         if claim is not None:
             ckey = claim["key"]
-            cand_id = allocate("c")
+            cand_id = alloc("c")
             claim_ids[ckey] = cand_id
-            cand_turn_ids = list(claim["evidence_turn_ids"])
-            c_ev_refs = ev_refs(cand_turn_ids)
-            if not any(tid in delta for tid in cand_turn_ids):
-                raise ValueError("candidate lacks current delta evidence")
+            cand_tids = list(claim["evidence_turn_ids"])
+            c_ev_refs = ev_refs(cand_tids)
 
-            is_replacement = op is not None and op["operation_type"] in {
-                "CORRECT",
-                "UPDATE_EVENT_STATE",
-            }
-            if is_replacement:
+            if op is not None and op["operation_type"] in {"CORRECT", "UPDATE_EVENT_STATE"}:
                 identity = deepcopy(claim_identities[op["target_claim_keys"][0]])
             else:
                 skey = claim["subject_key"]
                 if skey not in subject_ids or claim["relation"] is None:
                     raise ValueError(
-                        f"full claim {ckey!r} requires an explicitly declared subject_key in "
-                        f"subjects[] and non-null relation (got subject_key={skey!r}, "
-                        f"relation={claim['relation']!r}, declared_subjects={sorted(subject_ids)})"
+                        f"full claim {ckey!r} requires declared subject_key and non-null relation "
+                        f"(got subject_key={skey!r}, declared={sorted(subject_ids)})"
                     )
                 identity = {
                     "subject_ref": subject_ids[skey],
@@ -566,7 +503,7 @@ def compile_extract_rows(
 
             _check_rules(claim["knowledge_rule_refs"])
             vp = claim["value_proposal"]
-            proposed_value = None if vp is None else deepcopy(vp["value"])
+            val = None if vp is None else deepcopy(vp["value"])
             basis = (
                 {"kind": "none", "refs": [], "explanation": None}
                 if vp is None
@@ -577,51 +514,33 @@ def compile_extract_rows(
             for alt in claim["normalization_candidates"]:
                 _check_rules(alt["knowledge_rule_refs"])
 
-            if claim["epistemic"] == "explicit_unknown" and proposed_value is not None:
+            if claim["epistemic"] == "explicit_unknown" and val is not None:
                 raise ValueError("explicit_unknown declaration requires null proposed value")
-            if identity["relation"] in _INTEGER_SLOT_RELATIONS and proposed_value is not None:
-                is_valid_range = (
-                    isinstance(proposed_value, dict)
-                    and proposed_value.get("kind") == "range"
-                    and type(proposed_value.get("min")) is int
-                    and type(proposed_value.get("max")) is int
+            if identity["relation"] in _INTEGER_SLOT_RELATIONS and val is not None:
+                is_range = (
+                    isinstance(val, dict)
+                    and val.get("kind") == "range"
+                    and type(val.get("min")) is int
+                    and type(val.get("max")) is int
                 )
-                if type(proposed_value) is not int and not is_valid_range:
+                if type(val) is not int and not is_range:
                     raise ValueError(
                         f"claim {ckey!r} 的 relation={identity['relation']!r} 要求纯整数值"
-                        f"（如 4、5、2，地下室用负整数），禁止填字符串 {proposed_value!r}"
+                        f"（如 4、5、2，地下室用负整数），禁止填字符串 {val!r}"
                     )
             time_text = claim["time_text"]
-            if time_text is not None and not any(
-                time_text in turns[tid]["text"] for tid in cand_turn_ids
-            ):
+            if time_text is not None and not any(time_text in turns[t]["text"] for t in cand_tids):
                 raise ValueError("explicit valid time absent from cited source")
 
-            primary_turn = turns[cand_turn_ids[0]]
-            obs_turn = max(turns[tid]["turn_index"] for tid in cand_turn_ids)
-            claim_observed_turn[ckey] = obs_turn
-
-            if proposed_value is not None:
-                note("NORMALIZATION_PENDING", "Proposed value remains pending admission", [cand_id])
-            if claim["normalization_candidates"]:
-                note(
-                    "NORMALIZATION_CANDIDATES_PENDING",
-                    "External candidates unresolved",
-                    [cand_id],
-                )
-            if claim["speech_act"] not in ("statement", "answer"):
-                note("NON_FACT_SPEECH_ACT", "Non-factual speech act retained", [cand_id])
-            if primary_turn["role"] == "unknown":
-                note("UNKNOWN_SOURCE", "Unresolved source retained", [cand_id])
-            if claim["epistemic"] in ("uncertain", "explicit_unknown"):
-                note("EPISTEMIC_UNRESOLVED", "Uncertainty/unknown retained", [cand_id])
-
+            primary = turns[cand_tids[0]]
+            obs_turn = max(turns[t]["turn_index"] for t in cand_tids)
+            claim_obs_turn[ckey] = obs_turn
             out_candidates.append(
                 {
                     "temp_id": cand_id,
                     **identity,
-                    "raw_value": primary_turn["text"],
-                    "proposed_value": proposed_value,
+                    "raw_value": primary["text"],
+                    "proposed_value": val,
                     "unit": claim["unit"],
                     "normalization_basis": basis,
                     "knowledge_rule_refs": list(claim["knowledge_rule_refs"]),
@@ -629,74 +548,45 @@ def compile_extract_rows(
                     "polarity": claim["polarity"],
                     "epistemic": claim["epistemic"],
                     "speech_act": claim["speech_act"],
-                    "source_kind": primary_turn["role"],
+                    "source_kind": primary["role"],
                     "source_context": claim["source_context"],
                     "valid_time_status": "unspecified" if time_text is None else "explicit_text",
                     "valid_time_text": time_text,
                     "context_required": claim["context_required"],
                     "evidence_refs": c_ev_refs,
                     "observed_turn": obs_turn,
-                    "observed_turn_basis": "max_evidence_turn",
-                    "proposal_status": "proposed",
                 }
             )
 
         if op is not None:
-            op_id = allocate("o")
-            op_type = op["operation_type"]
+            op_id, op_type = alloc("o"), op["operation_type"]
             cue_ids = list(op["evidence_turn_ids"])
-            all_op_tids = list(cue_ids)
-            if cand_turn_ids:
-                all_op_tids.extend(cand_turn_ids)
-            target_refs: list[str] = []
-            deps: list[str] = []
+            all_tids = list(cue_ids) + list(cand_tids)
+            target_refs, deps = [], []
             for tkey in op["target_claim_keys"]:
                 target_refs.append(claim_ids[tkey])
-                dep_op_id = creators[tkey]
-                if dep_op_id not in deps:
-                    deps.append(dep_op_id)
-                all_op_tids.extend(op_sources[dep_op_id])
-
-            all_op_tids = list(dict.fromkeys(all_op_tids))
-            o_ev_refs = ev_refs(all_op_tids)
+                dep_id = creators[tkey]
+                if dep_id not in deps:
+                    deps.append(dep_id)
+                all_tids.extend(op_sources[dep_id])
+            all_tids = list(dict.fromkeys(all_tids))
+            o_ev_refs = ev_refs(all_tids)
 
             if cue_ids:
-                cue_cutoff = max(turns[tid]["turn_index"] for tid in cue_ids)
-                if any(turns[tid]["turn_index"] > cue_cutoff for tid in all_op_tids):
-                    latest_tid = max(all_op_tids, key=lambda tid: turns[tid]["turn_index"])
+                cutoff = max(turns[t]["turn_index"] for t in cue_ids)
+                if any(turns[t]["turn_index"] > cutoff for t in all_tids):
+                    latest = max(all_tids, key=lambda t: turns[t]["turn_index"])
                     raise ValueError(
-                        f"explicit operation cue precedes selected claim or dependency: "
                         f"{op_type} targeting {op['target_claim_keys']} has "
-                        f"operation.evidence_turn_ids={cue_ids} (max turn_index={cue_cutoff}), "
-                        f"must include latest turn_id {latest_tid!r} "
-                        f"(turn_index={turns[latest_tid]['turn_index']})"
+                        f"operation.evidence_turn_ids={cue_ids} (max turn_index={cutoff}), "
+                        f"must include latest turn_id {latest!r} "
+                        f"(turn_index={turns[latest]['turn_index']})"
                     )
-            if op_type != "NO_OP" and not any(tid in delta for tid in all_op_tids):
-                raise ValueError("operation lacks current delta evidence")
 
-            obs_turn = (
-                max(turns[tid]["turn_index"] for tid in all_op_tids)
-                if all_op_tids
-                else max_delta_turn
-            )
-            if claim is not None and claim_observed_turn[claim["key"]] > obs_turn:
-                raise ValueError("new candidate evidence occurs after operation")
-            if any(claim_observed_turn[tkey] > obs_turn for tkey in op["target_claim_keys"]):
-                raise ValueError("operation targets a future observation")
-            if any(op_observed_turn[d] > obs_turn for d in deps):
-                raise ValueError("operation depends on future observation")
-
-            op_sources[op_id] = all_op_tids
-            op_observed_turn[op_id] = obs_turn
+            obs_turn = max(turns[t]["turn_index"] for t in all_tids) if all_tids else max_delta_turn
+            op_sources[op_id] = all_tids
             if claim is not None:
                 creators[claim["key"]] = op_id
-            if op_type == "LINK_CONFLICT":
-                note(
-                    "TARGET_ALIGNMENT_PENDING",
-                    "Conflict targets require alignment at admission",
-                    [op_id],
-                )
-
             out_operations.append(
                 {
                     "temp_id": op_id,
@@ -708,28 +598,21 @@ def compile_extract_rows(
                     "time_relation": op["time_relation"],
                     "reason": op["reason"],
                     "observed_turn": obs_turn,
-                    "observed_turn_basis": (
-                        "max_evidence_turn" if all_op_tids else "max_delta_turn_for_no_op"
-                    ),
-                    "proposal_status": "proposed",
                 }
             )
 
-    # 3. Issues & review status
     resolved_issues: list[dict[str, Any]] = []
     for issue in cleaned["issues"]:
         refs: list[str] = []
         for ref in issue["refs"]:
             if "claim_key" in ref:
-                ckey = ref["claim_key"]
-                if ckey not in claim_ids:
-                    raise ValueError(f"unknown issue claim_key: {ckey}")
-                refs.append(claim_ids[ckey])
+                if ref["claim_key"] not in claim_ids:
+                    raise ValueError(f"unknown issue claim_key: {ref['claim_key']}")
+                refs.append(claim_ids[ref["claim_key"]])
             else:
-                skey = ref["subject_key"]
-                if skey not in subject_ids:
-                    raise ValueError(f"unknown issue subject_key: {skey}")
-                refs.append(subject_ids[skey])
+                if ref["subject_key"] not in subject_ids:
+                    raise ValueError(f"unknown issue subject_key: {ref['subject_key']}")
+                refs.append(subject_ids[ref["subject_key"]])
         resolved_issues.append(
             {"code": issue["code"], "description": issue["description"], "refs": refs}
         )
@@ -741,40 +624,16 @@ def compile_extract_rows(
     ):
         raise ValueError("empty proposal needs explicit NO_EXTRACTABLE_CONTENT")
 
-    combined: list[dict[str, Any]] = []
-    seen_sigs: set[str] = set()
-    for issue in resolved_issues + notes:
-        sig = json.dumps(issue, sort_keys=True, ensure_ascii=False)
-        if sig not in seen_sigs:
-            seen_sigs.add(sig)
-            combined.append(issue)
-
-    flagged_refs = {ref for issue in combined for ref in issue["refs"]}
-    for bucket in (out_subjects, out_candidates, out_operations):
-        for rec in bucket:
-            rec["review_status"] = (
-                "needs_review" if rec["temp_id"] in flagged_refs else "pending_admission"
-            )
-
     proposal = {
         "schema_version": "extraction_proposal.1",
-        "status": "needs_review" if combined else "proposed",
-        "structural_validation": "passed",
-        "semantic_validation": "not_performed",
-        "canonical_admission_performed": False,
         "case_ref": context["case"],
-        "extraction_status": "complete",
-        "completion_reason": None,
         "subjects": out_subjects,
         "evidence": evidence_list,
         "candidates": out_candidates,
         "operations": out_operations,
-        "issues": combined,
-        "error": None,
+        "issues": resolved_issues,
     }
-    audit = {
+    return proposal, {
         "model_transport": "extract_rows.1",
-        "status": "expanded_and_checked",
         "rejected_observation_target_rows": quarantined,
     }
-    return proposal, audit

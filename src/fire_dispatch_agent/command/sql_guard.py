@@ -135,9 +135,7 @@ def validate_readonly_sql(
             f"Only read-only SELECT / WITH queries are permitted (got {type(stmt).__name__})"
         )
 
-    cte_names = {
-        cte.alias_or_name.lower() for cte in stmt.find_all(exp.CTE) if cte.alias_or_name
-    }
+    cte_names = {cte.alias_or_name.lower() for cte in stmt.find_all(exp.CTE) if cte.alias_or_name}
     normalized_allowed = (
         frozenset(t.lower() for t in allowed_tables) if allowed_tables is not None else None
     )

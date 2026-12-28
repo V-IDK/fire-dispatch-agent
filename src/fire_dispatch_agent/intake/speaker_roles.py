@@ -1,11 +1,4 @@
-"""Strict same-cluster speaker-role adjudication (`caller` / `dispatcher` / `unknown`).
-
-Enforces:
-- Cross-cluster and unassigned-turn citations are rejected
-- Mixed caller + dispatcher evidence within one acoustic cluster downgrades to `unknown`
-- Already-assigned non-`unknown` roles are never overwritten
-- `case.content_hash` and `case.text_version` are recomputed when roles change
-"""
+"""Strict same-cluster speaker-role adjudication (`caller` / `dispatcher` / `unknown`)."""
 
 from __future__ import annotations
 
@@ -49,72 +42,45 @@ SPEAKER_ROLES_SYSTEM_PROMPT = (
 
 
 def make_role_input(task_input: dict[str, Any]) -> dict[str, Any]:
-    """Build eligible speaker-cluster payload excluding already-assigned clusters."""
     turns = task_input["turns"]
-    speakers = {turn["speaker_id"] for turn in turns if turn.get("speaker_id")}
-    already_assigned = {turn.get("speaker_id") for turn in turns if turn.get("role") != "unknown"}
+    speakers = {t["speaker_id"] for t in turns if t.get("speaker_id")}
+    already_assigned = {t.get("speaker_id") for t in turns if t.get("role") != "unknown"}
     return {
         "speaker_ids": sorted(speakers - already_assigned),
         "turns": [
-            {
-                "turn_id": turn["turn_id"],
-                "speaker_id": turn.get("speaker_id"),
-                "text": turn["text"],
-            }
-            for turn in turns
+            {"turn_id": t["turn_id"], "speaker_id": t.get("speaker_id"), "text": t["text"]}
+            for t in turns
         ],
     }
 
 
 def validate_role_evidence(
-    result: dict[str, Any],
-    role_input: dict[str, Any],
+    result: dict[str, Any], role_input: dict[str, Any]
 ) -> dict[str, dict[str, Any]]:
-    """Verify every cited turn belongs strictly to the claimed speaker cluster.
-
-    Mixed caller+dispatcher evidence or empty evidence downgrades to `unknown`.
-    """
-    if not isinstance(result, dict) or set(result) != {"groups"} or not isinstance(
-        result["groups"], list
-    ):
-        raise ValueError("Expected a JSON object with a single 'groups' array")
-
+    """Verify every cited turn belongs strictly to the claimed speaker cluster."""
     expected = set(role_input["speaker_ids"])
-    source = {turn["turn_id"]: turn["speaker_id"] for turn in role_input["turns"]}
+    source = {t["turn_id"]: t["speaker_id"] for t in role_input["turns"]}
     decisions: dict[str, dict[str, Any]] = {}
 
-    for group in result["groups"]:
-        if not isinstance(group, dict) or set(group) != {
-            "speaker_id",
-            "caller_turn_ids",
-            "dispatcher_turn_ids",
-        }:
-            raise ValueError("Invalid role evidence group fields")
+    for group in result.get("groups", []):
         speaker = group["speaker_id"]
-        if not isinstance(speaker, str) or speaker not in expected or speaker in decisions:
+        if speaker not in expected or speaker in decisions:
             raise ValueError(f"Missing, foreign or duplicate speaker group: {speaker}")
-        caller_refs = group["caller_turn_ids"]
-        dispatcher_refs = group["dispatcher_turn_ids"]
-        for refs in (caller_refs, dispatcher_refs):
-            if (
-                not isinstance(refs, list)
-                or any(not isinstance(ref, str) or source.get(ref) != speaker for ref in refs)
-                or len(refs) != len(set(refs))
-            ):
+        c_refs, d_refs = group["caller_turn_ids"], group["dispatcher_turn_ids"]
+        for refs in (c_refs, d_refs):
+            if any(source.get(ref) != speaker for ref in refs) or len(refs) != len(set(refs)):
                 raise ValueError(
                     f"Role evidence for {speaker} must cite distinct turns of the same cluster"
                 )
-        if bool(caller_refs) == bool(dispatcher_refs):
-            role = "unknown"
-            reason = "mixed_role_evidence" if caller_refs else "insufficient_evidence"
+        if bool(c_refs) == bool(d_refs):
+            role, reason = "unknown", ("mixed_role_evidence" if c_refs else "insufficient_evidence")
         else:
-            role = "caller" if caller_refs else "dispatcher"
-            reason = "role_evidence"
+            role, reason = ("caller" if c_refs else "dispatcher"), "role_evidence"
         decisions[speaker] = {
             "role": role,
             "reason": reason,
-            "caller_turn_ids": list(caller_refs),
-            "dispatcher_turn_ids": list(dispatcher_refs),
+            "caller_turn_ids": list(c_refs),
+            "dispatcher_turn_ids": list(d_refs),
         }
 
     if set(decisions) != expected:
@@ -123,32 +89,29 @@ def validate_role_evidence(
 
 
 def recompute_task_content_hash(
-    task_input: dict[str, Any],
-    *,
-    in_place: bool = False,
+    task_input: dict[str, Any], *, in_place: bool = False
 ) -> dict[str, Any]:
-    """Deterministically recompute `case.content_hash` and `case.text_version` from turns."""
     updated = task_input if in_place else deepcopy(task_input)
-    canonical_turns = [
-        {
-            "turn_id": t["turn_id"],
-            "turn_index": t["turn_index"],
-            "role": t["role"],
-            "text": t["text"],
-        }
-        for t in updated["turns"]
-    ]
-    digest = canonical_hash(canonical_turns)
+    digest = canonical_hash(
+        [
+            {
+                "turn_id": t["turn_id"],
+                "turn_index": t["turn_index"],
+                "role": t["role"],
+                "text": t["text"],
+            }
+            for t in updated["turns"]
+        ]
+    )
     updated["case"]["content_hash"] = digest
     updated["case"]["text_version"] = f"text_v1_{digest[:16]}"
     return updated
 
 
 def infer_speaker_roles(
-    task_input: dict[str, Any],
-    llm_client: LLMClient,
+    task_input: dict[str, Any], llm_client: LLMClient
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Adjudicate unknown speaker clusters via `llm_client` with strict evidence guard."""
+    """Adjudicate unknown speaker clusters via `llm_client` with strict same-cluster guard."""
     role_input = make_role_input(task_input)
     if not role_input["speaker_ids"]:
         return task_input, {"status": "no_eligible_groups", "groups": {}}
@@ -158,20 +121,13 @@ def infer_speaker_roles(
         {"role": "system", "content": SPEAKER_ROLES_SYSTEM_PROMPT},
         {"role": "user", "content": json.dumps(role_input, ensure_ascii=False)},
     ]
-    captured: list[dict[str, dict[str, Any]]] = []
-
-    def _validate_once(res: Any) -> None:
-        captured[:] = [validate_role_evidence(res, role_input)]
-
     try:
-        raw_result = llm_client.complete_json(
+        decisions = llm_client.complete_json(
             messages,
             stage="speaker_roles",
             json_schema=SPEAKER_ROLES_SCHEMA,
-            metadata={"call_id": case.get("call_id"), "incident_id": case.get("incident_id")},
-            post_validator=_validate_once,
+            post_validator=lambda res: validate_role_evidence(res, role_input),
         )
-        decisions = captured[0] if captured else validate_role_evidence(raw_result, role_input)
     except Exception as exc:
         return task_input, {
             "status": "rejected",
@@ -184,11 +140,10 @@ def infer_speaker_roles(
     updated = deepcopy(task_input)
     changed = False
     for turn in updated["turns"]:
-        decision = decisions.get(turn.get("speaker_id", ""))
-        if turn.get("role") == "unknown" and decision and decision["role"] != "unknown":
-            turn["role"] = decision["role"]
+        dec = decisions.get(turn.get("speaker_id", ""))
+        if turn.get("role") == "unknown" and dec and dec["role"] != "unknown":
+            turn["role"] = dec["role"]
             changed = True
-
     if changed:
         recompute_task_content_hash(updated, in_place=True)
 

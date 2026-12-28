@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fire-dispatch-agent"
-version = "0.1.0"
-description = "End-to-end firefighting dispatch & command AI agent with character-level evidence-grounded admission, event sourcing, and multi-source Text-to-SQL command Q&A."
+version = "0.2.0"
+description = "End-to-end firefighting dispatch & command AI agent with evidence-grounded admission, event sourcing, and multi-source Text-to-SQL command Q&A."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"
@@ -33,7 +33,6 @@ classifiers = [
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 
-# Core runtime stays lightweight and pure-Python wherever possible
 dependencies = [
   "jsonschema>=4.23.0",
   "pydantic>=2.9.0",
@@ -52,13 +51,8 @@ api = [
 asr = [
   "faster-whisper>=1.0.0",
 ]
-otel = [
-  "opentelemetry-api>=1.27.0",
-  "opentelemetry-sdk>=1.27.0",
-]
 dev = [
   "pytest>=8.3.0",
-  "pytest-asyncio>=0.24.0",
   "ruff>=0.8.0",
 ]
 
@@ -71,7 +65,9 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
-asyncio_default_fixture_loop_scope = "function"
+markers = [
+  "live: end-to-end tests calling the real OpenAI-compatible LLM API configured in .env",
+]
 
 [tool.ruff]
 line-length = 100

@@ -17,7 +17,6 @@ STRONG_WEIGHT = 30
 NORMAL_WEIGHT = 10
 BONUS_CRITICAL = 1000
 BONUS_HIGH = 100
-
 _NORMALIZE_RE = re.compile(r"[^\u4e00-\u9fa5a-z0-9]+")
 
 
@@ -26,21 +25,19 @@ def _str_tuple(raw: Any) -> tuple[str, ...]:
 
 
 def normalize_query(text: str) -> str:
-    """Keep only Chinese characters, lowercase ASCII letters, and digits."""
     return _NORMALIZE_RE.sub("", text.lower())
 
 
 def bigram_dice_similarity(a: str, b: str) -> float:
-    """Compute character-bigram multiset Dice similarity in `[0.0, 1.0]`."""
     if not a or not b:
         return 0.0
     if a == b:
         return 1.0
     if len(a) < 2 or len(b) < 2:
         return 0.0
-    grams_a = Counter(a[i : i + 2] for i in range(len(a) - 1))
-    grams_b = Counter(b[i : i + 2] for i in range(len(b) - 1))
-    return (2.0 * sum((grams_a & grams_b).values())) / ((len(a) - 1) + (len(b) - 1))
+    ga = Counter(a[i : i + 2] for i in range(len(a) - 1))
+    gb = Counter(b[i : i + 2] for i in range(len(b) - 1))
+    return (2.0 * sum((ga & gb).values())) / ((len(a) - 1) + (len(b) - 1))
 
 
 @dataclass(frozen=True)
@@ -79,19 +76,13 @@ class ScenarioDefinition:
     def is_alarm_mode(self) -> bool:
         return self.execution_mode.lower() == "alarm"
 
-    @property
-    def priority_bonus(self) -> int:
-        return BONUS_CRITICAL if self.is_critical else (BONUS_HIGH if self.is_high_priority else 0)
-
     def match(self, query: str) -> ScenarioMatch | None:
         if not self.enabled or not query or not query.strip():
             return None
         q = query.lower()
         if any(term.lower() in q for term in self.exclude):
             return None
-
-        score, strong_hits = 0, 0
-        hits: list[str] = []
+        score, strong_hits, hits = 0, 0, []
         for term in self.strong:
             if term.lower() in q:
                 score += STRONG_WEIGHT
@@ -101,9 +92,10 @@ class ScenarioDefinition:
             if term.lower() in q:
                 score += NORMAL_WEIGHT
                 hits.append(term)
-
         if strong_hits > 0:
-            score += self.priority_bonus
+            score += (
+                BONUS_CRITICAL if self.is_critical else (BONUS_HIGH if self.is_high_priority else 0)
+            )
         return (
             ScenarioMatch(scenario=self, score=score, hits=tuple(hits))
             if score >= self.min_score
@@ -112,15 +104,15 @@ class ScenarioDefinition:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ScenarioDefinition:
-        match_cfg = data.get("match") if isinstance(data.get("match"), dict) else {}
-        sql_entries = tuple(
+        m = data.get("match") if isinstance(data.get("match"), dict) else {}
+        sqls = tuple(
             SqlTemplateEntry(
-                id=str(item.get("id") or "default").strip(),
-                purpose=str(item.get("purpose") or "").strip(),
-                sql=str(item.get("sql") or "").strip(),
+                id=str(i.get("id") or "default").strip(),
+                purpose=str(i.get("purpose") or "").strip(),
+                sql=str(i.get("sql") or "").strip(),
             )
-            for item in (data.get("sqls") or [])
-            if isinstance(item, dict) and str(item.get("sql") or "").strip()
+            for i in (data.get("sqls") or [])
+            if isinstance(i, dict) and str(i.get("sql") or "").strip()
         )
         return cls(
             id=str(data.get("id") or "").strip(),
@@ -130,12 +122,12 @@ class ScenarioDefinition:
             execution_mode=str(data.get("executionMode") or "attr").strip(),
             guide_skill=str(data.get("guideSkill") or "").strip(),
             guide_sections=_str_tuple(data.get("guideSections")),
-            min_score=int(match_cfg.get("minScore", 40)),
-            strong=_str_tuple(match_cfg.get("strong")),
-            normal=_str_tuple(match_cfg.get("normal")),
-            exclude=_str_tuple(match_cfg.get("exclude")),
+            min_score=int(m.get("minScore", 40)),
+            strong=_str_tuple(m.get("strong")),
+            normal=_str_tuple(m.get("normal")),
+            exclude=_str_tuple(m.get("exclude")),
             rules=_str_tuple(data.get("rules")),
-            sqls=sql_entries,
+            sqls=sqls,
             answer_guide=_str_tuple(data.get("answerGuide")),
         )
 
@@ -180,25 +172,21 @@ class ScenarioRegistry:
         if not self.scenarios_dir.is_dir():
             return
         for path in sorted(self.scenarios_dir.iterdir()):
-            if path.suffix.lower() not in {".yaml", ".yml"} or not path.is_file():
-                continue
-            loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                definition = ScenarioDefinition.from_dict(loaded)
-                if definition.id and definition.enabled:
-                    self.scenarios.append(definition)
+            if path.suffix.lower() in {".yaml", ".yml"} and path.is_file():
+                loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+                if (
+                    isinstance(loaded, dict)
+                    and (defn := ScenarioDefinition.from_dict(loaded)).id
+                    and defn.enabled
+                ):
+                    self.scenarios.append(defn)
 
     def match(self, query: str) -> ScenarioMatch | None:
         best: ScenarioMatch | None = None
-        for scenario in self.scenarios:
-            res = scenario.match(query)
-            if res is not None and (best is None or res.score > best.score):
+        for sc in self.scenarios:
+            if (res := sc.match(query)) is not None and (best is None or res.score > best.score):
                 best = res
         return best
-
-    def match_high_priority(self, query: str) -> ScenarioMatch | None:
-        res = self.match(query)
-        return res if (res is not None and res.scenario.is_high_priority) else None
 
     def find_by_id(self, scenario_id: str) -> ScenarioDefinition | None:
         key = scenario_id.strip().lower()
@@ -230,25 +218,22 @@ class GuideQuestionMatcher:
     def load_entries(self) -> list[CanonicalQuestionEntry]:
         entries: list[CanonicalQuestionEntry] = []
         for sec in self.skill_loader.sections(self.guide_skill)[1:]:
-            for raw_line in sec.content.splitlines():
-                trimmed = raw_line.strip()
+            for line in sec.content.splitlines():
+                trimmed = line.strip()
                 if trimmed.startswith("### 问"):
-                    full_heading = trimmed[4:].strip()
-                    clean_q = re.sub(r"^问\s*\d+\s*[：:]\s*", "", full_heading).strip()
-                    phrases = (
-                        (full_heading, clean_q)
-                        if clean_q and clean_q != full_heading
-                        else (full_heading,)
-                    )
+                    heading = trimmed[4:].strip()
+                    clean = re.sub(r"^问\s*\d+\s*[：:]\s*", "", heading).strip()
                     entries.append(
                         CanonicalQuestionEntry(
-                            label=full_heading, chapter=sec.title, match_texts=phrases
+                            label=heading,
+                            chapter=sec.title,
+                            match_texts=(heading, clean)
+                            if clean and clean != heading
+                            else (heading,),
                         )
                     )
                 elif trimmed.startswith("典型问法") and entries:
-                    sep = trimmed.find("：")
-                    if sep < 0:
-                        sep = trimmed.find(":")
+                    sep = trimmed.find("：") if "：" in trimmed else trimmed.find(":")
                     if sep >= 0 and sep + 1 < len(trimmed):
                         extra = [
                             p.strip()
@@ -264,40 +249,31 @@ class GuideQuestionMatcher:
         return entries
 
     def _resolve_scenario(self, chapter: str) -> ScenarioDefinition | None:
-        first_alarm: ScenarioDefinition | None = None
+        first_alarm = None
         for sc in self.scenario_registry.scenarios:
-            if sc.guide_skill != self.guide_skill or not any(
-                k in chapter for k in sc.guide_sections
-            ):
-                continue
-            if not sc.is_alarm_mode:
-                return sc
-            if first_alarm is None:
-                first_alarm = sc
+            if sc.guide_skill == self.guide_skill and any(k in chapter for k in sc.guide_sections):
+                if not sc.is_alarm_mode:
+                    return sc
+                first_alarm = first_alarm or sc
         return first_alarm
 
     def match(self, query: str) -> ScenarioMatch | None:
-        if not query or not query.strip():
-            return None
-        nq = normalize_query(query)
+        nq = normalize_query(query or "")
         if len(nq) < 4:
             return None
-
-        best_entry: CanonicalQuestionEntry | None = None
-        best_sim = 0.0
+        best_entry, best_sim = None, 0.0
         for entry in self.load_entries():
-            for text in entry.match_texts:
-                sim = bigram_dice_similarity(nq, normalize_query(text))
-                if sim > best_sim:
+            for txt in entry.match_texts:
+                if (sim := bigram_dice_similarity(nq, normalize_query(txt))) > best_sim:
                     best_sim, best_entry = sim, entry
-
-        if best_entry is None or best_sim < self.min_similarity:
-            return None
-        scenario = self._resolve_scenario(best_entry.chapter)
-        if scenario is None:
+        if (
+            best_entry is None
+            or best_sim < self.min_similarity
+            or (sc := self._resolve_scenario(best_entry.chapter)) is None
+        ):
             return None
         return ScenarioMatch(
-            scenario=scenario,
+            scenario=sc,
             score=round(best_sim * 100),
             hits=(f"指南母问题「{best_entry.label}」",),
             section_key=best_entry.chapter,
@@ -320,7 +296,6 @@ class CommandRouter:
         self.retriever = retriever
 
     def route(self, query: str) -> RouteDecision:
-        # Score YAML scenarios once; high/critical wins immediately, normal yields to Tier 2 bigram
         tier1 = self.scenario_registry.match(query)
         if tier1 is not None and tier1.scenario.is_high_priority:
             return RouteDecision(
@@ -330,7 +305,6 @@ class CommandRouter:
                 hits=list(tier1.hits),
                 section_key=tier1.section_key,
             )
-
         if (tier2 := self.guide_matcher.match(query)) is not None:
             return RouteDecision(
                 tier="bigram_guide",
@@ -340,7 +314,6 @@ class CommandRouter:
                 section_key=tier2.section_key,
                 question_label=tier2.question_label,
             )
-
         if tier1 is not None:
             return RouteDecision(
                 tier="yaml_scenario",
@@ -349,8 +322,6 @@ class CommandRouter:
                 hits=list(tier1.hits),
                 section_key=tier1.section_key,
             )
-
         return RouteDecision(
-            tier="kb_fallback",
-            kb_result=self.retriever.retrieve_dual_intent(query),
+            tier="kb_fallback", kb_result=self.retriever.retrieve_dual_intent(query)
         )

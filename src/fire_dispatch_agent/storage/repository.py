@@ -1,4 +1,4 @@
-"""Typed repository layer bridging upstream intake/admission and downstream command Q&A."""
+"""Typed SQLite repository hub bridging upstream intake/admission and downstream command Q&A."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from fire_dispatch_agent.storage.db import get_connection, immediate_transaction
 
 DEFAULT_LOCAL_TZ = timezone(timedelta(hours=8))
 UPSTREAM_INCIDENT_STATUS = "已接警待到场"
-_PLACEHOLDER_VALUES = frozenset({"", "待核", "待核实", "未取得", "00000", "接警待核警情"})
+_PLACEHOLDERS = frozenset({"", "待核", "待核实", "未取得", "00000", "接警待核警情"})
 _UNSET: Any = object()
 VALID_SESSION_ENTRY_TYPES = frozenset({"message", "compaction"})
 _MEDIA_TYPES = frozenset(
@@ -46,6 +46,20 @@ _REPORT_SUMMARY_COLS = (
     "review_checks",
     "created_at",
 )
+_QUOTE_KEYS = (
+    "evidence_id",
+    "turn_id",
+    "turn_index",
+    "source_kind",
+    "start",
+    "end",
+    "quote",
+    "location_status",
+)
+_SESSION_COLS = (
+    "entry_id, conversation_id, parent_id, entry_type, role, turn_id, "
+    "incident_id, content, payload_json, token_estimate, created_at"
+)
 
 
 def _utc_now() -> str:
@@ -53,18 +67,15 @@ def _utc_now() -> str:
 
 
 def normalize_timestamp(
-    raw: Any,
-    *,
-    default_tz: timezone = DEFAULT_LOCAL_TZ,
+    raw: Any, *, default_tz: timezone = DEFAULT_LOCAL_TZ
 ) -> tuple[str | None, int | None]:
-    """Normalize ISO-8601 strings, naive local timestamps, or epoch ms/s to (UTC ISO, epoch_ms)."""
+    """Normalize ISO-8601 strings, naive timestamps, or epoch ms/s to `(UTC ISO, epoch_ms)`."""
     if raw is None or isinstance(raw, bool):
         return None, None
     if isinstance(raw, (int, float)):
         try:
             ms = int(raw) if abs(raw) >= 1_000_000_000_000 else int(raw * 1000)
-            dt = datetime.fromtimestamp(ms / 1000.0, tz=UTC)
-            return dt.strftime("%Y-%m-%dT%H:%M:%SZ"), ms
+            return datetime.fromtimestamp(ms / 1000.0, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ"), ms
         except (ValueError, OverflowError, OSError):
             return None, None
     if isinstance(raw, str):
@@ -73,9 +84,8 @@ def normalize_timestamp(
             return None, None
         if text.isdigit():
             return normalize_timestamp(int(text), default_tz=default_tz)
-        iso_candidate = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
         try:
-            dt = datetime.fromisoformat(iso_candidate)
+            dt = datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text)
         except ValueError:
             return None, None
         if dt.tzinfo is None:
@@ -85,72 +95,59 @@ def normalize_timestamp(
     return None, None
 
 
-def _is_placeholder(value: Any) -> bool:
-    return value is None or str(value).strip() in _PLACEHOLDER_VALUES
+def _is_placeholder(val: Any) -> bool:
+    return val is None or str(val).strip() in _PLACEHOLDERS
 
 
-def _first_fact_value(
-    view: dict[str, Any] | None,
-    relations: tuple[str, ...],
-) -> tuple[Any, bool]:
-    """Return `(proposed_value, is_uncertain)` for the first matching relation in a view."""
+def _first_fact(view: dict[str, Any] | None, relations: tuple[str, ...]) -> tuple[Any, bool]:
     if not view:
         return None, False
-    for bucket, uncertain in (("current_facts", False), ("unresolved_facts", True)):
+    for bucket, unc in (("current_facts", False), ("unresolved_facts", True)):
         for rel in relations:
             for fact in view.get(bucket) or []:
                 if fact.get("relation") == rel and fact.get("proposed_value") not in (None, ""):
-                    is_unc = uncertain or fact.get("epistemic") in {"estimated", "uncertain"}
-                    return fact.get("proposed_value"), is_unc
+                    return fact["proposed_value"], unc or fact.get("epistemic") in {
+                        "estimated",
+                        "uncertain",
+                    }
     return None, False
 
 
-def _summarize_upstream_view(
-    view: dict[str, Any],
-    *,
-    call_id: str,
-    report_meta: dict[str, Any] | None = None,
+def _summarize_view(
+    view: dict[str, Any], *, call_id: str, report_meta: dict[str, Any] | None = None
 ) -> str:
-    """Build a concise, anti-hallucination grounded summary for a single upstream call view."""
     parts: list[str] = []
-    addr, addr_unc = _first_fact_value(view, ("incident_address", "initial.location"))
-    floor, floor_unc = _first_fact_value(view, ("incident_floor",))
-    incident_desc, inc_unc = _first_fact_value(
-        view, ("initial.incident", "observed_phenomenon", "event_type")
-    )
-    trapped, trapped_unc = _first_fact_value(view, ("trapped_count", "initial.trapped_count"))
+    addr, addr_u = _first_fact(view, ("incident_address", "initial.location"))
+    floor, floor_u = _first_fact(view, ("incident_floor",))
+    desc, desc_u = _first_fact(view, ("initial.incident", "observed_phenomenon", "event_type"))
+    trapped, trap_u = _first_fact(view, ("trapped_count", "initial.trapped_count"))
 
     if addr:
-        loc_str = str(addr)
-        if floor is not None and f"{floor}楼" not in loc_str and f"{floor}层" not in loc_str:
-            loc_str += f"（{floor}楼{'待核' if floor_unc else ''}）"
-        if addr_unc:
-            loc_str += "（待核）"
-        parts.append(f"地点：{loc_str}")
-    if incident_desc:
-        parts.append(f"反映情况：{incident_desc}{'（待核）' if inc_unc else ''}")
+        loc = str(addr)
+        if floor is not None and f"{floor}楼" not in loc and f"{floor}层" not in loc:
+            loc += f"（{floor}楼{'待核' if floor_u else ''}）"
+        parts.append(f"地点：{loc}{'（待核）' if addr_u else ''}")
+    if desc:
+        parts.append(f"反映情况：{desc}{'（待核）' if desc_u else ''}")
     if type(trapped) is int:
-        parts.append(f"提及被困：{trapped}人{'（待核）' if trapped_unc else ''}")
+        parts.append(f"提及被困：{trapped}人{'（待核）' if trap_u else ''}")
     if report_meta and report_meta.get("category_name"):
         parts.append(f"初报分类：{report_meta['category_name']}({report_meta['template_id']})")
-
     if not parts:
-        caller_quotes = [
-            str(ev.get("quote") or "").strip()
-            for ev in view.get("evidence") or []
-            if ev.get("source_kind") == "caller"
-            and ev.get("quote")
-            and ev.get("location_status") == "located"
+        quotes = [
+            str(e.get("quote") or "").strip()
+            for e in view.get("evidence") or []
+            if e.get("source_kind") == "caller" and e.get("quote")
         ]
-        if caller_quotes:
-            parts.append("报警人原话：" + " / ".join(f"「{q}」" for q in caller_quotes[:2]))
-        else:
-            parts.append(f"已登记通话 {call_id} 准入视图（具体要素待核实）")
+        parts.append(
+            "报警人原话：" + " / ".join(f"「{q}」" for q in quotes[:2])
+            if quotes
+            else f"已登记通话 {call_id} 准入视图（具体要素待核实）"
+        )
     return "；".join(parts)
 
 
 def _summarize_field_update(row: dict[str, Any]) -> str:
-    """Build a concise grounded summary for a formal `field_updates` row (null != 0)."""
     parts: list[str] = []
     if row.get("fire_status"):
         parts.append(f"态势：{row['fire_status']}")
@@ -166,30 +163,22 @@ def _summarize_field_update(row: dict[str, Any]) -> str:
 
 
 def _walk_branch(
-    entries: list[dict[str, Any]],
-    leaf_id: str,
-    conversation_id: str,
+    entries: list[dict[str, Any]], leaf_id: str, conversation_id: str
 ) -> list[dict[str, Any]]:
-    """Walk `parent_id` from `leaf_id` to root over in-memory entries, returning root->leaf."""
     by_id = {e["entry_id"]: e for e in entries}
     if leaf_id not in by_id:
         raise ValueError(f"Leaf entry {leaf_id!r} not found in conversation {conversation_id!r}")
-    path_rev: list[dict[str, Any]] = []
-    visited: set[str] = set()
-    cursor: str | None = leaf_id
-    while cursor is not None:
-        if cursor in visited:
-            raise ValueError(
-                f"Cycle detected in session tree for conversation {conversation_id!r} at {cursor!r}"
-            )
-        node = by_id.get(cursor)
-        if node is None:
-            break
-        visited.add(cursor)
-        path_rev.append(node)
-        cursor = node["parent_id"]
-    path_rev.reverse()
-    return path_rev
+    path: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    cur: str | None = leaf_id
+    while cur is not None and (node := by_id.get(cur)) is not None:
+        if cur in seen:
+            raise ValueError(f"Cycle detected in session tree at {cur!r}")
+        seen.add(cur)
+        path.append(node)
+        cur = node["parent_id"]
+    path.reverse()
+    return path
 
 
 class StorageRepository:
@@ -199,7 +188,7 @@ class StorageRepository:
         self.db_path = init_database(db_path)
 
     # ------------------------------------------------------------------
-    # Upstream Append-Only Admission Ledger
+    # Upstream Append-Only Admission Ledger, Views, Reports & Checkpoints
     # ------------------------------------------------------------------
 
     def commit_admission_batch(
@@ -212,7 +201,6 @@ class StorageRepository:
         state: dict[str, Any],
         execution: dict[str, Any],
     ) -> dict[str, Any]:
-        """Append batch & events transactionally to the append-only SQLite ledger."""
         batch_record = {
             "case_ref": state["case_ref"],
             "knowledge_history": state["knowledge_history"],
@@ -236,11 +224,9 @@ class StorageRepository:
             if row is None:
                 now = _utc_now()
                 conn.execute(
-                    """
-                    INSERT INTO admission_batches
-                        (incident_id, call_id, batch_id, request_hash, batch_json, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    """,
+                    "INSERT INTO admission_batches "
+                    "(incident_id, call_id, batch_id, request_hash, batch_json, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
                     (
                         incident_id,
                         call_id,
@@ -250,26 +236,23 @@ class StorageRepository:
                         now,
                     ),
                 )
-                for event in state["events"]:
+                for ev in state["events"]:
                     conn.execute(
-                        """
-                        INSERT INTO admission_events
-                            (incident_id, call_id, batch_id, sequence, event_json, created_at)
-                        VALUES (?, ?, ?, ?, ?, ?)
-                        """,
+                        "INSERT INTO admission_events "
+                        "(incident_id, call_id, batch_id, sequence, event_json, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
                         (
                             incident_id,
                             call_id,
                             batch_id,
-                            event["sequence"],
-                            json_dumps_canonical(event),
+                            ev["sequence"],
+                            json_dumps_canonical(ev),
                             now,
                         ),
                     )
         return state
 
     def get_batch_state_version(self, call_id: str, batch_id: str) -> int:
-        """Return the 1-based ordinal `state_version` for `(call_id, batch_id)`."""
         with get_connection(self.db_path) as conn:
             existing = conn.execute(
                 "SELECT rowid FROM admission_batches WHERE call_id = ? AND batch_id = ?",
@@ -282,23 +265,18 @@ class StorageRepository:
                     (call_id, existing["rowid"]),
                 ).fetchone()["cnt"]
                 return max(1, int(cnt))
-            cnt = conn.execute(
-                "SELECT COUNT(*) AS cnt FROM admission_batches WHERE call_id = ?",
-                (call_id,),
-            ).fetchone()["cnt"]
-            return int(cnt) + 1
-
-    # ------------------------------------------------------------------
-    # Reportable Views, Initial Reports & Pipeline Checkpoints
-    # ------------------------------------------------------------------
+            return (
+                int(
+                    conn.execute(
+                        "SELECT COUNT(*) AS cnt FROM admission_batches WHERE call_id = ?",
+                        (call_id,),
+                    ).fetchone()["cnt"]
+                )
+                + 1
+            )
 
     def save_incident_view(
-        self,
-        *,
-        incident_id: str,
-        call_id: str,
-        state_version: int,
-        view: dict[str, Any],
+        self, *, incident_id: str, call_id: str, state_version: int, view: dict[str, Any]
     ) -> None:
         with immediate_transaction(self.db_path) as conn:
             conn.execute(
@@ -314,7 +292,7 @@ class StorageRepository:
                 (incident_id, call_id, state_version, json_dumps_canonical(view), _utc_now()),
             )
 
-    def _fetch_incident_views(
+    def _fetch_views(
         self, conn: sqlite3.Connection, incident_id: str, call_id: str | None = None
     ) -> list[dict[str, Any]]:
         clause = (
@@ -324,12 +302,8 @@ class StorageRepository:
         )
         params: tuple[Any, ...] = (incident_id, call_id) if call_id is not None else (incident_id,)
         rows = conn.execute(
-            f"""
-            SELECT incident_id, call_id, state_version, view_json, updated_at
-            FROM incident_views
-            {clause}
-            ORDER BY updated_at DESC, rowid DESC
-            """,
+            f"SELECT incident_id, call_id, state_version, view_json, updated_at "
+            f"FROM incident_views {clause} ORDER BY updated_at DESC, rowid DESC",
             params,
         ).fetchall()
         return [
@@ -347,7 +321,7 @@ class StorageRepository:
         self, incident_id: str, *, call_id: str | None = None
     ) -> list[dict[str, Any]]:
         with get_connection(self.db_path) as conn:
-            return self._fetch_incident_views(conn, incident_id, call_id)
+            return self._fetch_views(conn, incident_id, call_id)
 
     def save_incident_report(
         self,
@@ -368,11 +342,10 @@ class StorageRepository:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO incident_reports (
-                    report_id, incident_id, call_id, template_id, category_code,
-                    category_name, district, handoff_status, markdown,
+                    report_id, incident_id, call_id, template_id, category_code, category_name,
+                    district, handoff_status, markdown,
                     fact_plan_json, review_checks_json, created_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     report_id,
@@ -390,7 +363,7 @@ class StorageRepository:
                 ),
             )
 
-    def _fetch_incident_reports(
+    def _fetch_reports(
         self, conn: sqlite3.Connection, incident_id: str, call_id: str | None = None
     ) -> list[dict[str, Any]]:
         clause = (
@@ -400,20 +373,15 @@ class StorageRepository:
         )
         params: tuple[Any, ...] = (incident_id, call_id) if call_id is not None else (incident_id,)
         rows = conn.execute(
-            f"""
-            SELECT report_id, incident_id, call_id, template_id, category_code,
-                   category_name, district, handoff_status, markdown,
-                   fact_plan_json, review_checks_json, created_at
-            FROM incident_reports
-            {clause}
-            ORDER BY created_at DESC, rowid DESC
-            """,
+            f"SELECT report_id, incident_id, call_id, template_id, category_code, category_name, "
+            f"district, handoff_status, markdown, fact_plan_json, review_checks_json, created_at "
+            f"FROM incident_reports {clause} ORDER BY created_at DESC, rowid DESC",
             params,
         ).fetchall()
-        results: list[dict[str, Any]] = []
+        out = []
         for r in rows:
-            fact_plan = json.loads(r["fact_plan_json"])
-            results.append(
+            fp = json.loads(r["fact_plan_json"])
+            out.append(
                 {
                     "report_id": r["report_id"],
                     "incident_id": r["incident_id"],
@@ -423,52 +391,139 @@ class StorageRepository:
                     "category_name": r["category_name"],
                     "district": r["district"],
                     "handoff_status": r["handoff_status"],
-                    "routing": fact_plan.get("routing"),
+                    "routing": fp.get("routing"),
                     "markdown": r["markdown"],
-                    "fact_plan": fact_plan,
+                    "fact_plan": fp,
                     "review_checks": json.loads(r["review_checks_json"]),
                     "created_at": r["created_at"],
                 }
             )
-        return results
+        return out
 
     def get_incident_reports(
         self, incident_id: str, *, call_id: str | None = None
     ) -> list[dict[str, Any]]:
         with get_connection(self.db_path) as conn:
-            return self._fetch_incident_reports(conn, incident_id, call_id)
+            return self._fetch_reports(conn, incident_id, call_id)
 
-    # ------------------------------------------------------------------
-    # Upstream -> Downstream `incidents` Projection, Dossier & Unified Timeline
-    # ------------------------------------------------------------------
+    def get_upstream_context(self, incident_id: str) -> dict[str, Any]:
+        """Aggregate all calls' 3-column views, quotes, pending checks & initial reports."""
+        with get_connection(self.db_path) as conn:
+            views = self._fetch_views(conn, incident_id)
+            reports = self._fetch_reports(conn, incident_id)
 
-    def get_incident_record(self, incident_id: str) -> dict[str, Any] | None:
+        reports_by_call = {}
+        for rpt in reports:
+            reports_by_call.setdefault(rpt["call_id"], rpt)
+
+        buckets: dict[str, list[dict[str, Any]]] = {
+            k: []
+            for k in ("current_facts", "unresolved_facts", "disputed_facts", "pending_candidates")
+        }
+        quotes: list[dict[str, Any]] = []
+        calls: list[dict[str, Any]] = []
+        call_ids: list[str] = []
+        unclosed: list[str] = []
+
+        for vr in reversed(views):
+            cid, updated_at, view = vr["call_id"], vr["updated_at"], vr["view"]
+            call_ids.append(cid)
+            rpt = reports_by_call.get(cid)
+            if rpt is None:
+                unclosed.append(cid)
+            for bkey, dest in buckets.items():
+                dest.extend(
+                    {**row, "call_id": cid, "recorded_at": updated_at} for row in view.get(bkey, [])
+                )
+            quotes.extend(
+                {"call_id": cid, "recorded_at": updated_at, **{k: ev.get(k) for k in _QUOTE_KEYS}}
+                for ev in view.get("evidence", [])
+            )
+            calls.append(
+                {
+                    "call_id": cid,
+                    "state_version": vr["state_version"],
+                    "updated_at": updated_at,
+                    "closed": rpt is not None,
+                    "report_id": rpt["report_id"] if rpt else None,
+                    "template_id": rpt["template_id"] if rpt else None,
+                    "current_fact_count": len(view.get("current_facts", [])),
+                    "unresolved_fact_count": len(view.get("unresolved_facts", [])),
+                    "disputed_fact_count": len(view.get("disputed_facts", [])),
+                    "quote_count": len(view.get("evidence", [])),
+                }
+            )
+
+        rpt_summaries = [{k: r[k] for k in (*_REPORT_SUMMARY_COLS, "markdown")} for r in reports]
+        latest_rpt = (
+            {k: v for k, v in rpt_summaries[0].items() if k != "created_at"}
+            if rpt_summaries
+            else None
+        )
+        return {
+            "success": True,
+            "incident_id": incident_id,
+            "has_upstream_view": bool(views),
+            "has_initial_report": latest_rpt is not None,
+            "call_count": len(views),
+            "call_ids": call_ids,
+            "unclosed_call_ids": unclosed,
+            "calls": calls,
+            **buckets,
+            "verbatim_quotes": quotes,
+            "review_checks": list(
+                dict.fromkeys(c for r in reports for c in (r.get("review_checks") or []))
+            ),
+            "initial_report": latest_rpt,
+            "initial_reports_count": len(reports),
+            "initial_reports": rpt_summaries,
+        }
+
+    def get_pipeline_checkpoint(self, call_id: str) -> dict[str, Any] | None:
         with get_connection(self.db_path) as conn:
             row = conn.execute(
-                "SELECT * FROM incidents WHERE incident_id = ?", (incident_id,)
+                "SELECT checkpoint_json FROM pipeline_checkpoints WHERE call_id = ?", (call_id,)
             ).fetchone()
-        return dict(row) if row is not None else None
+        return json.loads(row["checkpoint_json"]) if row is not None else None
+
+    def save_pipeline_checkpoint(
+        self, *, call_id: str, incident_id: str, checkpoint: dict[str, Any]
+    ) -> None:
+        with immediate_transaction(self.db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO pipeline_checkpoints (call_id, incident_id, checkpoint_json, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(call_id) DO UPDATE SET
+                    incident_id = excluded.incident_id,
+                    checkpoint_json = excluded.checkpoint_json,
+                    updated_at = excluded.updated_at
+                """,
+                (call_id, incident_id, json_dumps_canonical(checkpoint), _utc_now()),
+            )
+
+    # ------------------------------------------------------------------
+    # Incidents Projection, Group Media, Dossier & Unified Timeline
+    # ------------------------------------------------------------------
 
     def list_incidents(self, *, limit: int = 100) -> list[dict[str, Any]]:
-        """List all sandbox and upstream-only incidents with multi-source summary counts."""
         with get_connection(self.db_path) as conn:
             rows = conn.execute(
                 """
-                SELECT
-                    i.incident_id, i.alarm_number, i.incident_name, i.address, i.district,
-                    i.category_code, i.category_name, i.alarm_level, i.status, i.summary,
-                    i.alarm_time, i.commander, i.lat, i.lon,
-                    (SELECT COUNT(*) FROM incident_views v
-                        WHERE v.incident_id = i.incident_id) AS upstream_view_count,
-                    (SELECT COUNT(*) FROM incident_reports r
-                        WHERE r.incident_id = i.incident_id) AS initial_report_count,
-                    (SELECT COUNT(*) FROM dispatched_units d
-                        WHERE d.incident_id = i.incident_id) AS dispatched_unit_count,
-                    (SELECT COUNT(*) FROM field_updates f
-                        WHERE f.incident_id = i.incident_id) AS field_update_count,
-                    (SELECT COUNT(*) FROM group_messages g
-                        WHERE g.incident_id = i.incident_id AND g.is_withdraw = 0)
-                        AS group_message_count
+                SELECT i.incident_id, i.alarm_number, i.incident_name, i.address, i.district,
+                       i.category_code, i.category_name, i.alarm_level, i.status, i.summary,
+                       i.alarm_time, i.commander, i.lat, i.lon,
+                       (SELECT COUNT(*) FROM incident_views v
+                            WHERE v.incident_id = i.incident_id) AS upstream_view_count,
+                       (SELECT COUNT(*) FROM incident_reports r
+                            WHERE r.incident_id = i.incident_id) AS initial_report_count,
+                       (SELECT COUNT(*) FROM dispatched_units d
+                            WHERE d.incident_id = i.incident_id) AS dispatched_unit_count,
+                       (SELECT COUNT(*) FROM field_updates f
+                            WHERE f.incident_id = i.incident_id) AS field_update_count,
+                       (SELECT COUNT(*) FROM group_messages g
+                            WHERE g.incident_id = i.incident_id AND g.is_withdraw = 0)
+                            AS group_message_count
                 FROM incidents i
                 ORDER BY i.alarm_time DESC, i.incident_id DESC
                 LIMIT ?
@@ -476,62 +531,48 @@ class StorageRepository:
                 (max(1, min(limit, 500)),),
             ).fetchall()
             results = [dict(r) for r in rows]
-            known_ids = {r["incident_id"] for r in results}
-
-            # Include any upstream-only incidents missing an `incidents` projection row
-            extra_rows = conn.execute(
-                """
-                SELECT incident_id, COUNT(*) AS view_cnt, MAX(updated_at) AS last_updated
-                FROM incident_views
-                GROUP BY incident_id
-                ORDER BY last_updated DESC
-                """
-            ).fetchall()
-            for ex in extra_rows:
+            known = {r["incident_id"] for r in results}
+            for ex in conn.execute(
+                "SELECT incident_id, COUNT(*) AS view_cnt, MAX(updated_at) AS last_updated "
+                "FROM incident_views GROUP BY incident_id ORDER BY last_updated DESC"
+            ).fetchall():
                 inc_id = ex["incident_id"]
-                if inc_id in known_ids:
-                    continue
-                rpt_cnt = conn.execute(
-                    "SELECT COUNT(*) AS cnt FROM incident_reports WHERE incident_id = ?",
-                    (inc_id,),
-                ).fetchone()["cnt"]
-                results.append(
-                    {
-                        "incident_id": inc_id,
-                        "alarm_number": inc_id,
-                        "incident_name": f"上游接报警情 {inc_id}",
-                        "address": "待核实",
-                        "district": "待核",
-                        "category_code": "00000",
-                        "category_name": "待核",
-                        "alarm_level": 1,
-                        "status": UPSTREAM_INCIDENT_STATUS,
-                        "summary": "",
-                        "alarm_time": ex["last_updated"] or "",
-                        "commander": None,
-                        "lat": None,
-                        "lon": None,
-                        "upstream_view_count": int(ex["view_cnt"]),
-                        "initial_report_count": int(rpt_cnt),
-                        "dispatched_unit_count": 0,
-                        "field_update_count": 0,
-                        "group_message_count": 0,
-                    }
-                )
+                if inc_id not in known:
+                    rpt_cnt = conn.execute(
+                        "SELECT COUNT(*) AS cnt FROM incident_reports WHERE incident_id = ?",
+                        (inc_id,),
+                    ).fetchone()["cnt"]
+                    results.append(
+                        {
+                            "incident_id": inc_id,
+                            "alarm_number": inc_id,
+                            "incident_name": f"上游接报警情 {inc_id}",
+                            "address": "待核实",
+                            "district": "待核",
+                            "category_code": "00000",
+                            "category_name": "待核",
+                            "alarm_level": 1,
+                            "status": UPSTREAM_INCIDENT_STATUS,
+                            "summary": "",
+                            "alarm_time": ex["last_updated"] or "",
+                            "commander": None,
+                            "lat": None,
+                            "lon": None,
+                            "upstream_view_count": int(ex["view_cnt"]),
+                            "initial_report_count": int(rpt_cnt),
+                            "dispatched_unit_count": 0,
+                            "field_update_count": 0,
+                            "group_message_count": 0,
+                        }
+                    )
         return results[:limit]
 
     def get_group_media_metadata(self, media_id: str) -> dict[str, Any] | None:
-        """Look up synthetic media metadata from unretracted group_messages by `media_id`."""
         with get_connection(self.db_path) as conn:
             rows = conn.execute(
-                """
-                SELECT message_id, incident_id, group_id, sender_name, role_name,
-                       message_type, content, send_time_ms
-                FROM group_messages
-                WHERE is_withdraw = 0 AND content LIKE ?
-                ORDER BY send_time_ms DESC
-                LIMIT 20
-                """,
+                "SELECT message_id, incident_id, sender_name, role_name, message_type, content "
+                "FROM group_messages WHERE is_withdraw = 0 AND content LIKE ? "
+                "ORDER BY send_time_ms DESC LIMIT 20",
                 (f'%"{media_id}"%',),
             ).fetchall()
         for row in rows:
@@ -562,57 +603,48 @@ class StorageRepository:
         report: dict[str, Any] | None = None,
         alarm_time: str | None = None,
     ) -> dict[str, Any]:
-        """Project an upstream call/report into `incidents` without clobbering dispatch fields."""
+        """Project upstream call/report into `incidents` without overwriting dispatched rows."""
         case_ref = (view.get("case_ref") if view else None) or (
             report["fact_plan"].get("case_ref") if report and report.get("fact_plan") else {}
         )
         routing = (report.get("routing") or {}) if report else {}
 
         alarm_number = str((case_ref or {}).get("police_number") or "").strip() or incident_id
-        raw_addr, _ = _first_fact_value(view, ("incident_address", "initial.location"))
+        raw_addr, _ = _first_fact(view, ("incident_address", "initial.location"))
         address = str(raw_addr).strip() if raw_addr else "待核实"
+        verified_dist = routing.get("district") or (report.get("district") if report else None)
+        district = str(verified_dist).strip() if verified_dist else "待核"
 
-        # District MUST only come from verified report routing (district-in-address checked).
-        verified_district = routing.get("district") or (report.get("district") if report else None)
-        district = str(verified_district).strip() if verified_district else "待核"
-
-        verified_cat_code = routing.get("category_code") or (
-            report.get("category_code") if report else None
-        )
-        verified_cat_name = routing.get("category_name") or (
-            report.get("category_name") if report else None
-        )
-        if verified_cat_code:
-            category_code = str(verified_cat_code).strip()
-            category_name = str(verified_cat_name or "待核").strip()
+        cat_code = routing.get("category_code") or (report.get("category_code") if report else None)
+        cat_name = routing.get("category_name") or (report.get("category_name") if report else None)
+        if cat_code:
+            category_code, category_name = str(cat_code).strip(), str(cat_name or "待核").strip()
         else:
-            ev_type, ev_unc = _first_fact_value(view, ("event_type",))
-            category_code = "00000"
-            category_name = str(ev_type).strip() if (ev_type and not ev_unc) else "待核"
+            ev_type, ev_u = _first_fact(view, ("event_type",))
+            category_code, category_name = (
+                "00000",
+                (str(ev_type).strip() if (ev_type and not ev_u) else "待核"),
+            )
 
-        incident_desc, _ = _first_fact_value(
-            view, ("initial.incident", "observed_phenomenon", "event_type")
-        )
+        desc, _ = _first_fact(view, ("initial.incident", "observed_phenomenon", "event_type"))
         if not _is_placeholder(address):
-            title_core = address[:26]
             suffix = (
-                str(incident_desc).strip()[:20]
-                if incident_desc
+                str(desc).strip()[:20]
+                if desc
                 else (category_name if not _is_placeholder(category_name) else "接报警情")
             )
-            incident_name = f"{title_core}{suffix}"
+            incident_name = f"{address[:26]}{suffix}"
         elif not _is_placeholder(district) and not _is_placeholder(category_name):
             incident_name = f"{district}{category_name}"
         else:
             incident_name = "接警待核警情"
 
-        summary_core = (
-            _summarize_upstream_view(view, call_id=call_id, report_meta=routing or report)
+        summary = f"[上游接警:{call_id}] " + (
+            _summarize_view(view, call_id=call_id, report_meta=routing or report)
             if view
             else f"上游初报已生成（{category_name}）"
         )
-        summary = f"[上游接警:{call_id}] {summary_core}"
-        effective_alarm_time = (alarm_time or "").strip() or _utc_now()
+        eff_time = (alarm_time or "").strip() or _utc_now()
 
         with immediate_transaction(self.db_path) as conn:
             existing_row = conn.execute(
@@ -620,13 +652,9 @@ class StorageRepository:
             ).fetchone()
             if existing_row is None:
                 conn.execute(
-                    """
-                    INSERT INTO incidents (
-                        incident_id, alarm_number, incident_name, address, district,
-                        category_code, category_name, alarm_level, status, summary, alarm_time
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
+                    "INSERT INTO incidents (incident_id, alarm_number, incident_name, address, "
+                    "district, category_code, category_name, alarm_level, status, summary, "
+                    "alarm_time) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         incident_id,
                         alarm_number,
@@ -638,13 +666,13 @@ class StorageRepository:
                         1,
                         UPSTREAM_INCIDENT_STATUS,
                         summary,
-                        effective_alarm_time,
+                        eff_time,
                     ),
                 )
                 return {"action": "inserted", "incident_id": incident_id}
 
             existing = dict(existing_row)
-            candidates = {
+            cands = {
                 "address": address,
                 "district": district,
                 "category_code": category_code,
@@ -653,17 +681,16 @@ class StorageRepository:
                 "summary": summary,
             }
             if existing.get("status") != UPSTREAM_INCIDENT_STATUS:
-                # Preserve pre-existing dispatched/sandbox rows; only fill placeholder columns.
                 updates = {
-                    col: val
-                    for col, val in candidates.items()
-                    if _is_placeholder(existing.get(col)) and not _is_placeholder(val)
+                    c: v
+                    for c, v in cands.items()
+                    if _is_placeholder(existing.get(c)) and not _is_placeholder(v)
                 }
                 if not updates:
                     return {"action": "preserved", "incident_id": incident_id}
                 action = "enriched_existing"
             else:
-                updates = {col: val for col, val in candidates.items() if not _is_placeholder(val)}
+                updates = {c: v for c, v in cands.items() if not _is_placeholder(v)}
                 updates["summary"] = summary
                 if (
                     existing.get("alarm_number") in {"", incident_id}
@@ -672,14 +699,14 @@ class StorageRepository:
                     updates["alarm_number"] = alarm_number
                 action = "updated"
 
-            set_clause = ", ".join(f"{col} = ?" for col in updates)
             conn.execute(
-                f"UPDATE incidents SET {set_clause} WHERE incident_id = ?",
+                f"UPDATE incidents SET {', '.join(f'{c} = ?' for c in updates)} "
+                "WHERE incident_id = ?",
                 (*updates.values(), incident_id),
             )
             return {"action": action, "incident_id": incident_id}
 
-    def _query_group_messages_conn(
+    def _query_group_conn(
         self,
         conn: sqlite3.Connection,
         incident_id: str,
@@ -687,85 +714,65 @@ class StorageRepository:
         max_messages: int = 200,
         now_ms: int | None = None,
     ) -> dict[str, Any]:
-        cutoff_ms = now_ms if now_ms is not None else int(time.time() * 1000)
+        cutoff = now_ms if now_ms is not None else int(time.time() * 1000)
         rows = conn.execute(
-            """
-            SELECT message_id, incident_id, group_id, sender_id, sender_name,
-                   role_name, message_type, content, send_time_ms
-            FROM group_messages
-            WHERE incident_id = ? AND is_withdraw = 0 AND send_time_ms <= ?
-            ORDER BY send_time_ms DESC, message_id DESC
-            LIMIT ?
-            """,
-            (incident_id, cutoff_ms, max_messages),
+            "SELECT message_id, incident_id, group_id, sender_id, sender_name, role_name, "
+            "message_type, content, send_time_ms FROM group_messages "
+            "WHERE incident_id = ? AND is_withdraw = 0 AND send_time_ms <= ? "
+            "ORDER BY send_time_ms DESC, message_id DESC LIMIT ?",
+            (incident_id, cutoff, max_messages),
         ).fetchall()
 
-        messages: list[dict[str, Any]] = []
-        group_ids: list[str] = []
-        media_count = 0
-        parse_failures = 0
-
+        messages, group_ids, media_cnt, parse_errs = [], [], 0, 0
         for row in rows:
-            gid = row["group_id"]
-            if gid not in group_ids:
-                group_ids.append(gid)
+            if row["group_id"] not in group_ids:
+                group_ids.append(row["group_id"])
             item = dict(row)
-            raw_content = str(row["content"] or "")
-            if (
-                str(row["message_type"] or "").lower() in _MEDIA_TYPES
-                or '"media_id"' in raw_content
-            ):
+            raw = str(row["content"] or "")
+            if str(row["message_type"] or "").lower() in _MEDIA_TYPES or '"media_id"' in raw:
                 try:
-                    parsed = json.loads(raw_content)
-                    media_id = parsed.get("media_id") if isinstance(parsed, dict) else None
-                    if (
-                        not isinstance(media_id, str)
-                        or not media_id.strip()
-                        or media_id in {".", ".."}
-                    ):
-                        parse_failures += 1
+                    parsed = json.loads(raw)
+                    mid = parsed.get("media_id") if isinstance(parsed, dict) else None
+                    if not isinstance(mid, str) or not mid.strip() or mid in {".", ".."}:
+                        parse_errs += 1
                     else:
-                        media_entry: dict[str, Any] = {
+                        entry: dict[str, Any] = {
                             "type": row["message_type"] or "file",
-                            "media_id": media_id,
-                            "url": f"/media/{media_id}",
+                            "media_id": mid,
+                            "url": f"/media/{mid}",
                         }
                         if isinstance(parsed.get("filename"), str):
-                            media_entry["filename"] = parsed["filename"]
-                        for src_k, dst_k in (
+                            entry["filename"] = parsed["filename"]
+                        for sk, dk in (
                             ("duration_seconds", "durationSeconds"),
                             ("size_bytes", "sizeBytes"),
                         ):
-                            v = parsed.get(src_k)
-                            if type(v) is int:
-                                media_entry[dst_k] = v
-                        item["media"] = [media_entry]
-                        media_count += 1
+                            if type(parsed.get(sk)) is int:
+                                entry[dk] = parsed[sk]
+                        item["media"] = [entry]
+                        media_cnt += 1
                 except ValueError:
-                    parse_failures += 1
+                    parse_errs += 1
             messages.append(item)
 
-        status = (
-            "NO_MESSAGES" if not messages else ("MEDIA_PARSE_FAILED" if parse_failures else "OK")
-        )
+        status = "NO_MESSAGES" if not messages else ("MEDIA_PARSE_FAILED" if parse_errs else "OK")
         return {
             "success": True,
             "status": status,
             "incident_id": incident_id,
             "group_ids": group_ids,
-            "query_time_ms": cutoff_ms,
+            "query_time_ms": cutoff,
             "message_count": len(messages),
-            "media_count": media_count,
-            "media_parse_failure_count": parse_failures,
+            "media_count": media_cnt,
+            "media_parse_failure_count": parse_errs,
             "messages": messages,
         }
 
     def query_group_messages(
         self, incident_id: str, *, max_messages: int = 200, now_ms: int | None = None
     ) -> dict[str, Any]:
-        """Query unretracted group-chat messages up to `now_ms`, parsing media metadata."""
         with get_connection(self.db_path) as conn:
-            return self._query_group_messages_conn(
+            return self._query_group_conn(
                 conn, incident_id, max_messages=max_messages, now_ms=now_ms
             )
 
@@ -780,60 +787,64 @@ class StorageRepository:
         group_res: dict[str, Any],
     ) -> dict[str, Any]:
         reports_by_call: dict[str, dict[str, Any]] = {}
-        for rpt in reports:
-            reports_by_call.setdefault(rpt["call_id"], rpt)
+        for r in reports:
+            reports_by_call.setdefault(r["call_id"], r)
 
         sortable: list[tuple[tuple[bool, int, int, int, str], dict[str, Any]]] = []
 
         def _add(
-            event_id: str,
-            raw_time: Any,
-            seq_idx: int,
-            source_type: str,
+            eid: str,
+            raw_t: Any,
+            seq: int,
+            src: str,
             level: str,
             rank: int,
             actor: str,
             summary: str,
             details: dict[str, Any],
         ) -> None:
-            ts_utc, ts_ms = normalize_timestamp(raw_time)
-            entry = {
-                "event_id": event_id,
-                "timestamp_utc": ts_utc,
-                "timestamp_ms": ts_ms,
-                "raw_time": raw_time,
-                "source_type": source_type,
-                "verification_level": level,
-                "authority_rank": rank,
-                "actor": actor,
-                "summary": summary,
-                "details": details,
-            }
-            sortable.append(((ts_ms is None, ts_ms or 0, seq_idx, rank, event_id), entry))
+            ts_utc, ts_ms = normalize_timestamp(raw_t)
+            sortable.append(
+                (
+                    (ts_ms is None, ts_ms or 0, seq, rank, eid),
+                    {
+                        "event_id": eid,
+                        "timestamp_utc": ts_utc,
+                        "timestamp_ms": ts_ms,
+                        "raw_time": raw_t,
+                        "source_type": src,
+                        "verification_level": level,
+                        "authority_rank": rank,
+                        "actor": actor,
+                        "summary": summary,
+                        "details": details,
+                    },
+                )
+            )
 
-        for seq_idx, view_row in enumerate(reversed(views)):
-            call_id, view = view_row["call_id"], view_row["view"]
-            rpt_meta = reports_by_call.get(call_id)
+        for seq, vr in enumerate(reversed(views)):
+            cid, view = vr["call_id"], vr["view"]
+            rpt = reports_by_call.get(cid)
             quotes = [
-                {k: ev.get(k) for k in ("turn_id", "source_kind", "quote", "start", "end")}
-                for ev in view.get("evidence") or []
-                if ev.get("quote") and ev.get("location_status") == "located"
+                {k: e.get(k) for k in ("turn_id", "source_kind", "quote", "start", "end")}
+                for e in view.get("evidence") or []
+                if e.get("quote")
             ]
             _add(
-                f"call:{call_id}",
-                view_row.get("updated_at"),
-                seq_idx,
+                f"call:{cid}",
+                vr.get("updated_at"),
+                seq,
                 "caller_intake",
                 "caller_unverified",
                 1,
-                f"报警通话({call_id})",
-                _summarize_upstream_view(view, call_id=call_id, report_meta=rpt_meta),
+                f"报警通话({cid})",
+                _summarize_view(view, call_id=cid, report_meta=rpt),
                 {
-                    "call_id": call_id,
-                    "state_version": view_row["state_version"],
-                    "closed": rpt_meta is not None,
-                    "report_id": rpt_meta["report_id"] if rpt_meta else None,
-                    "template_id": rpt_meta["template_id"] if rpt_meta else None,
+                    "call_id": cid,
+                    "state_version": vr["state_version"],
+                    "closed": rpt is not None,
+                    "report_id": rpt["report_id"] if rpt else None,
+                    "template_id": rpt["template_id"] if rpt else None,
                     "current_fact_count": len(view.get("current_facts") or []),
                     "unresolved_fact_count": len(view.get("unresolved_facts") or []),
                     "disputed_fact_count": len(view.get("disputed_facts") or []),
@@ -841,12 +852,11 @@ class StorageRepository:
                     "quotes": quotes,
                 },
             )
-
-        for seq_idx, row in enumerate(field_updates):
+        for seq, row in enumerate(field_updates):
             _add(
                 f"field:{row['update_id']}",
                 row.get("reported_at"),
-                seq_idx,
+                seq,
                 "field_update",
                 "field_confirmed",
                 3,
@@ -854,9 +864,8 @@ class StorageRepository:
                 _summarize_field_update(row),
                 {k: v for k, v in row.items() if k not in {"incident_id", "reported_at"}},
             )
-
-        for seq_idx, msg in enumerate(reversed(group_res["messages"])):
-            summary_text = (
+        for seq, msg in enumerate(reversed(group_res["messages"])):
+            txt = (
                 f"上传媒体《{msg['media'][0].get('filename') or msg['media'][0].get('media_id')}》"
                 if msg.get("media")
                 else str(msg.get("content") or "")
@@ -864,12 +873,12 @@ class StorageRepository:
             _add(
                 f"group:{msg['message_id']}",
                 msg.get("send_time_ms"),
-                seq_idx,
+                seq,
                 "group_message",
                 "group_live",
                 2,
                 f"{msg['sender_name']}({msg['role_name']})",
-                summary_text,
+                txt,
                 {
                     "message_id": msg["message_id"],
                     "group_id": msg["group_id"],
@@ -881,12 +890,9 @@ class StorageRepository:
                 },
             )
 
-        sortable.sort(key=lambda pair: pair[0])
-        timeline = [entry for _, entry in sortable]
-
-        def _latest_of(src: str) -> dict[str, Any] | None:
-            return next((item for item in reversed(timeline) if item["source_type"] == src), None)
-
+        sortable.sort(key=lambda p: p[0])
+        timeline = [e for _, e in sortable]
+        latest_of = lambda s: next((i for i in reversed(timeline) if i["source_type"] == s), None)  # noqa: E731
         return {
             "success": True,
             "incident_id": incident_id,
@@ -902,9 +908,9 @@ class StorageRepository:
                 "initial_reports": len(reports),
             },
             "latest_by_source": {
-                "caller_intake": _latest_of("caller_intake"),
-                "field_update": _latest_of("field_update"),
-                "group_message": _latest_of("group_message"),
+                "caller_intake": latest_of("caller_intake"),
+                "field_update": latest_of("field_update"),
+                "group_message": latest_of("group_message"),
             },
             "latest_overall": timeline[-1] if timeline else None,
             "timeline": timeline,
@@ -915,14 +921,15 @@ class StorageRepository:
     def build_incident_timeline(
         self, incident_id: str, *, max_group_messages: int = 200, now_ms: int | None = None
     ) -> dict[str, Any]:
-        """Fuse all calls, formal field updates, and unretracted group chat in one DB connection."""
         with get_connection(self.db_path) as conn:
-            inc_row = conn.execute(
+            inc = conn.execute(
                 "SELECT * FROM incidents WHERE incident_id = ?", (incident_id,)
             ).fetchone()
-            views = self._fetch_incident_views(conn, incident_id)
-            reports = self._fetch_incident_reports(conn, incident_id)
-            field_updates = [
+            views, reports = (
+                self._fetch_views(conn, incident_id),
+                self._fetch_reports(conn, incident_id),
+            )
+            fus = [
                 dict(r)
                 for r in conn.execute(
                     "SELECT * FROM field_updates WHERE incident_id = ? "
@@ -930,29 +937,30 @@ class StorageRepository:
                     (incident_id,),
                 ).fetchall()
             ]
-            group_res = self._query_group_messages_conn(
+            grp = self._query_group_conn(
                 conn, incident_id, max_messages=max_group_messages, now_ms=now_ms
             )
         return self._assemble_timeline(
             incident_id,
-            incident_row=dict(inc_row) if inc_row is not None else None,
+            incident_row=dict(inc) if inc else None,
             views=views,
             reports=reports,
-            field_updates=field_updates,
-            group_res=group_res,
+            field_updates=fus,
+            group_res=grp,
         )
 
     def get_incident_dossier(self, incident_id: str) -> dict[str, Any] | None:
-        """Fetch full upstream + downstream dossier and timeline for an incident in 1 conn."""
         with get_connection(self.db_path) as conn:
-            inc_row = conn.execute(
+            inc = conn.execute(
                 "SELECT * FROM incidents WHERE incident_id = ?", (incident_id,)
             ).fetchone()
-            views = self._fetch_incident_views(conn, incident_id)
-            reports = self._fetch_incident_reports(conn, incident_id)
-            if inc_row is None and not views and not reports:
+            views, reports = (
+                self._fetch_views(conn, incident_id),
+                self._fetch_reports(conn, incident_id),
+            )
+            if inc is None and not views and not reports:
                 return None
-            dispatched_units = [
+            units = [
                 dict(r)
                 for r in conn.execute(
                     "SELECT * FROM dispatched_units WHERE incident_id = ? "
@@ -960,7 +968,7 @@ class StorageRepository:
                     (incident_id,),
                 ).fetchall()
             ]
-            field_updates = [
+            fus = [
                 dict(r)
                 for r in conn.execute(
                     "SELECT * FROM field_updates WHERE incident_id = ? "
@@ -968,23 +976,23 @@ class StorageRepository:
                     (incident_id,),
                 ).fetchall()
             ]
-            group_res = self._query_group_messages_conn(conn, incident_id)
+            grp = self._query_group_conn(conn, incident_id)
 
-        incident_dict = dict(inc_row) if inc_row is not None else None
-        timeline = self._assemble_timeline(
+        inc_dict = dict(inc) if inc else None
+        tl = self._assemble_timeline(
             incident_id,
-            incident_row=incident_dict,
+            incident_row=inc_dict,
             views=views,
             reports=reports,
-            field_updates=field_updates,
-            group_res=group_res,
+            field_updates=fus,
+            group_res=grp,
         )
         return {
             "incident_id": incident_id,
-            "sandbox_incident": incident_dict,
-            "dispatched_units": dispatched_units,
-            "field_updates": list(reversed(field_updates)),
-            "group_messages": group_res,
+            "sandbox_incident": inc_dict,
+            "dispatched_units": units,
+            "field_updates": list(reversed(fus)),
+            "group_messages": grp,
             "upstream_view": views[0]["view"] if views else None,
             "upstream_views": views,
             "upstream_views_count": len(views),
@@ -992,7 +1000,7 @@ class StorageRepository:
             "initial_reports": reports,
             "initial_reports_count": len(reports),
             "situation_timeline": {
-                k: timeline[k]
+                k: tl[k]
                 for k in (
                     "has_on_site_feedback",
                     "source_counts",
@@ -1002,29 +1010,6 @@ class StorageRepository:
                 )
             },
         }
-
-    def get_pipeline_checkpoint(self, call_id: str) -> dict[str, Any] | None:
-        with get_connection(self.db_path) as conn:
-            row = conn.execute(
-                "SELECT checkpoint_json FROM pipeline_checkpoints WHERE call_id = ?", (call_id,)
-            ).fetchone()
-        return json.loads(row["checkpoint_json"]) if row is not None else None
-
-    def save_pipeline_checkpoint(
-        self, *, call_id: str, incident_id: str, checkpoint: dict[str, Any]
-    ) -> None:
-        with immediate_transaction(self.db_path) as conn:
-            conn.execute(
-                """
-                INSERT INTO pipeline_checkpoints (call_id, incident_id, checkpoint_json, updated_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(call_id) DO UPDATE SET
-                    incident_id = excluded.incident_id,
-                    checkpoint_json = excluded.checkpoint_json,
-                    updated_at = excluded.updated_at
-                """,
-                (call_id, incident_id, json_dumps_canonical(checkpoint), _utc_now()),
-            )
 
     # ------------------------------------------------------------------
     # Conversations & Append-Only Session Tree (`session_entries`)
@@ -1038,8 +1023,7 @@ class StorageRepository:
         user_id: str | None = None,
         incident_id: str | None = None,
     ) -> None:
-        title = " ".join(first_prompt.split())[:30] or "新会话"
-        now = _utc_now()
+        title, now = " ".join(first_prompt.split())[:30] or "新会话", _utc_now()
         with immediate_transaction(self.db_path) as conn:
             conn.execute(
                 """
@@ -1055,37 +1039,27 @@ class StorageRepository:
             )
 
     def list_conversations(self, user_id: str | None = None) -> list[dict[str, Any]]:
-        clause = "WHERE user_id = ?" if user_id else ""
-        params: tuple[Any, ...] = (user_id,) if user_id else ()
+        clause, params = ("WHERE user_id = ?", (user_id,)) if user_id else ("", ())
         with get_connection(self.db_path) as conn:
             rows = conn.execute(
-                f"""
-                SELECT conversation_id, user_id, title, incident_id, active_leaf_id,
-                       created_at, updated_at
-                FROM conversations
-                {clause}
-                ORDER BY updated_at DESC
-                LIMIT 200
-                """,
+                f"SELECT conversation_id, user_id, title, incident_id, active_leaf_id, "
+                f"created_at, updated_at FROM conversations {clause} "
+                "ORDER BY updated_at DESC LIMIT 200",
                 params,
             ).fetchall()
-        return [dict(row) for row in rows]
+        return [dict(r) for r in rows]
 
     def get_conversation(self, conversation_id: str) -> dict[str, Any] | None:
         with get_connection(self.db_path) as conn:
             row = conn.execute(
-                """
-                SELECT conversation_id, user_id, title, incident_id, active_leaf_id,
-                       created_at, updated_at
-                FROM conversations
-                WHERE conversation_id = ?
-                """,
+                "SELECT conversation_id, user_id, title, incident_id, active_leaf_id, "
+                "created_at, updated_at FROM conversations WHERE conversation_id = ?",
                 (conversation_id,),
             ).fetchone()
-        return dict(row) if row is not None else None
+        return dict(row) if row else None
 
     @staticmethod
-    def _decode_session_entry(row: sqlite3.Row) -> dict[str, Any]:
+    def _decode_entry(row: sqlite3.Row) -> dict[str, Any]:
         return {
             "entry_id": row["entry_id"],
             "conversation_id": row["conversation_id"],
@@ -1115,158 +1089,121 @@ class StorageRepository:
         entry_id: str | None = None,
         advance_leaf: bool = True,
     ) -> dict[str, Any]:
-        """Append an immutable node to the session tree and optionally advance active leaf."""
         if entry_type not in VALID_SESSION_ENTRY_TYPES:
-            raise ValueError(
-                f"Invalid session entry_type={entry_type!r}; "
-                f"expected one of {sorted(VALID_SESSION_ENTRY_TYPES)}"
-            )
-        prefix = "ENT" if entry_type == "message" else "CMP"
-        resolved_entry_id = (entry_id or f"{prefix}_{uuid.uuid4().hex[:12]}").strip()
-        payload_dict = dict(payload or {})
-        tok_est = max(0, int(token_estimate))
-        now = _utc_now()
+            raise ValueError(f"Invalid session entry_type={entry_type!r}")
+        eid = (
+            entry_id or f"{'ENT' if entry_type == 'message' else 'CMP'}_{uuid.uuid4().hex[:12]}"
+        ).strip()
+        p_dict, tok_est, now = dict(payload or {}), max(0, int(token_estimate)), _utc_now()
 
         with immediate_transaction(self.db_path) as conn:
-            conv_row = conn.execute(
+            conv = conn.execute(
                 "SELECT active_leaf_id FROM conversations WHERE conversation_id = ?",
                 (conversation_id,),
             ).fetchone()
-            if conv_row is None:
-                title = " ".join(content.split())[:30] or "新会话"
+            if conv is None:
                 conn.execute(
-                    """
-                    INSERT INTO conversations
-                        (conversation_id, user_id, title, incident_id, active_leaf_id,
-                         created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (conversation_id, None, title, incident_id, None, now, now),
+                    "INSERT INTO conversations (conversation_id, user_id, title, incident_id, "
+                    "active_leaf_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        conversation_id,
+                        None,
+                        " ".join(content.split())[:30] or "新会话",
+                        incident_id,
+                        None,
+                        now,
+                        now,
+                    ),
                 )
-                current_leaf = None
+                cur_leaf = None
             else:
-                current_leaf = conv_row["active_leaf_id"]
+                cur_leaf = conv["active_leaf_id"]
 
-            if parent_id is _UNSET:
-                resolved_parent_id = current_leaf
-            else:
-                resolved_parent_id = parent_id
-                if resolved_parent_id is not None:
-                    parent_row = conn.execute(
-                        "SELECT entry_id FROM session_entries "
-                        "WHERE entry_id = ? AND conversation_id = ?",
-                        (resolved_parent_id, conversation_id),
-                    ).fetchone()
-                    if parent_row is None:
-                        raise ValueError(
-                            f"Parent entry {resolved_parent_id!r} not found in "
-                            f"conversation {conversation_id!r}"
-                        )
+            resolved_parent = cur_leaf if parent_id is _UNSET else parent_id
+            if parent_id is not _UNSET and resolved_parent is not None:
+                if not conn.execute(
+                    "SELECT 1 FROM session_entries WHERE entry_id = ? AND conversation_id = ?",
+                    (resolved_parent, conversation_id),
+                ).fetchone():
+                    raise ValueError(
+                        f"Parent entry {resolved_parent!r} not found in "
+                        f"conversation {conversation_id!r}"
+                    )
 
             conn.execute(
-                """
-                INSERT INTO session_entries (
-                    entry_id, conversation_id, parent_id, entry_type, role,
-                    turn_id, incident_id, content, payload_json, token_estimate, created_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
+                f"INSERT INTO session_entries ({_SESSION_COLS}) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
-                    resolved_entry_id,
+                    eid,
                     conversation_id,
-                    resolved_parent_id,
+                    resolved_parent,
                     entry_type,
                     role,
                     turn_id,
                     incident_id,
                     content,
-                    json_dumps_canonical(payload_dict),
+                    json_dumps_canonical(p_dict),
                     tok_est,
                     now,
                 ),
             )
             if advance_leaf:
                 conn.execute(
-                    """
-                    UPDATE conversations
-                    SET active_leaf_id = ?,
-                        incident_id = COALESCE(?, incident_id),
-                        updated_at = ?
-                    WHERE conversation_id = ?
-                    """,
-                    (resolved_entry_id, incident_id, now, conversation_id),
+                    "UPDATE conversations SET active_leaf_id = ?, "
+                    "incident_id = COALESCE(?, incident_id), updated_at = ? "
+                    "WHERE conversation_id = ?",
+                    (eid, incident_id, now, conversation_id),
                 )
 
         return {
-            "entry_id": resolved_entry_id,
+            "entry_id": eid,
             "conversation_id": conversation_id,
-            "parent_id": resolved_parent_id,
+            "parent_id": resolved_parent,
             "entry_type": entry_type,
             "role": role,
             "turn_id": turn_id,
             "incident_id": incident_id,
             "content": content,
-            "payload": payload_dict,
+            "payload": p_dict,
             "token_estimate": tok_est,
             "created_at": now,
         }
 
-    def get_session_entry(self, entry_id: str) -> dict[str, Any] | None:
-        with get_connection(self.db_path) as conn:
-            row = conn.execute(
-                """
-                SELECT entry_id, conversation_id, parent_id, entry_type, role,
-                       turn_id, incident_id, content, payload_json, token_estimate, created_at
-                FROM session_entries
-                WHERE entry_id = ?
-                """,
-                (entry_id,),
-            ).fetchone()
-        return self._decode_session_entry(row) if row is not None else None
-
     def list_session_entries(self, conversation_id: str) -> list[dict[str, Any]]:
         with get_connection(self.db_path) as conn:
             rows = conn.execute(
-                """
-                SELECT entry_id, conversation_id, parent_id, entry_type, role,
-                       turn_id, incident_id, content, payload_json, token_estimate, created_at
-                FROM session_entries
-                WHERE conversation_id = ?
-                ORDER BY rowid ASC
-                """,
+                f"SELECT {_SESSION_COLS} FROM session_entries "
+                "WHERE conversation_id = ? ORDER BY rowid ASC",
                 (conversation_id,),
             ).fetchall()
-        return [self._decode_session_entry(row) for row in rows]
+        return [self._decode_entry(r) for r in rows]
 
     def get_session_branch(
         self, conversation_id: str, *, leaf_id: str | None = None
     ) -> list[dict[str, Any]]:
-        """Walk `parent_id` from `leaf_id` (or `active_leaf_id`) to root, returning root->leaf."""
-        target_leaf = leaf_id
-        if target_leaf is None:
+        target = leaf_id
+        if target is None:
             conv = self.get_conversation(conversation_id)
             if not conv or not conv.get("active_leaf_id"):
                 return []
-            target_leaf = conv["active_leaf_id"]
-        return _walk_branch(
-            self.list_session_entries(conversation_id), target_leaf, conversation_id
-        )
+            target = conv["active_leaf_id"]
+        return _walk_branch(self.list_session_entries(conversation_id), target, conversation_id)
 
     def switch_conversation_leaf(self, conversation_id: str, leaf_id: str | None) -> dict[str, Any]:
-        """Point `conversations.active_leaf_id` to an existing node to branch/rewind safely."""
         conv = self.get_conversation(conversation_id)
         if conv is None:
             raise ValueError(f"Conversation {conversation_id!r} not found")
-        entries = self.list_session_entries(conversation_id)
-        active_path = _walk_branch(entries, leaf_id, conversation_id) if leaf_id is not None else []
-
+        active_path = (
+            _walk_branch(self.list_session_entries(conversation_id), leaf_id, conversation_id)
+            if leaf_id is not None
+            else []
+        )
         with immediate_transaction(self.db_path) as conn:
             conn.execute(
                 "UPDATE conversations SET active_leaf_id = ?, updated_at = ? "
                 "WHERE conversation_id = ?",
                 (leaf_id, _utc_now(), conversation_id),
             )
-
         return {
             "conversation_id": conversation_id,
             "previous_leaf_id": conv.get("active_leaf_id"),
@@ -1276,23 +1213,19 @@ class StorageRepository:
         }
 
     def get_session_tree(self, conversation_id: str) -> dict[str, Any]:
-        """Inspect the full append-only session tree (roots, leaves, compactions, active branch)."""
         conv = self.get_conversation(conversation_id)
         entries = self.list_session_entries(conversation_id)
-        children_by_parent: dict[str, list[str]] = {}
-        roots: list[str] = []
-        parent_ids_used: set[str] = set()
-        compactions: list[dict[str, Any]] = []
-
-        for entry in entries:
-            eid, pid = entry["entry_id"], entry["parent_id"]
+        children: dict[str, list[str]] = {}
+        roots, used_parents, compactions = [], set(), []
+        for e in entries:
+            eid, pid = e["entry_id"], e["parent_id"]
             if pid is None:
                 roots.append(eid)
             else:
-                parent_ids_used.add(pid)
-                children_by_parent.setdefault(pid, []).append(eid)
-            if entry["entry_type"] == "compaction":
-                p = entry["payload"]
+                used_parents.add(pid)
+                children.setdefault(pid, []).append(eid)
+            if e["entry_type"] == "compaction":
+                p = e["payload"]
                 compactions.append(
                     {
                         "entry_id": eid,
@@ -1303,26 +1236,22 @@ class StorageRepository:
                         "tokens_before": p.get("tokens_before"),
                         "tokens_after": p.get("tokens_after"),
                         "trigger": p.get("trigger"),
-                        "created_at": entry["created_at"],
+                        "created_at": e["created_at"],
                     }
                 )
-
-        leaves = [e["entry_id"] for e in entries if e["entry_id"] not in parent_ids_used]
-        active_leaf_id = conv.get("active_leaf_id") if conv else None
-        active_path = (
-            _walk_branch(entries, active_leaf_id, conversation_id) if active_leaf_id else []
-        )
+        active_leaf = conv.get("active_leaf_id") if conv else None
+        active_path = _walk_branch(entries, active_leaf, conversation_id) if active_leaf else []
         return {
             "conversation_id": conversation_id,
             "exists": conv is not None,
             "incident_id": conv.get("incident_id") if conv else None,
-            "active_leaf_id": active_leaf_id,
+            "active_leaf_id": active_leaf,
             "entry_count": len(entries),
             "compaction_count": len(compactions),
             "roots": roots,
-            "leaves": leaves,
+            "leaves": [e["entry_id"] for e in entries if e["entry_id"] not in used_parents],
             "active_path_entry_ids": [e["entry_id"] for e in active_path],
-            "children_by_parent": children_by_parent,
+            "children_by_parent": children,
             "compactions": compactions,
             "entries": entries,
         }
@@ -1330,49 +1259,47 @@ class StorageRepository:
     def list_chat_messages(
         self, conversation_id: str, *, leaf_id: str | None = None
     ) -> list[dict[str, Any]]:
-        """List conversation Q&A messages along the active (or specified) session-tree branch."""
-        branch = self.get_session_branch(conversation_id, leaf_id=leaf_id)
         messages: list[dict[str, Any]] = []
-        for entry in branch:
-            if entry["entry_type"] != "message":
+        for e in self.get_session_branch(conversation_id, leaf_id=leaf_id):
+            if e["entry_type"] != "message":
                 continue
-            role, payload = entry["role"], entry["payload"]
+            role, p = e["role"], e["payload"]
             if role == "user":
                 messages.append(
                     {
                         "role": "user",
-                        "content": entry["content"],
+                        "content": e["content"],
                         "thinking": None,
                         "tableDataList": [],
                         "chartList": [],
-                        "incident_id": entry["incident_id"],
-                        "entry_id": entry["entry_id"],
-                        "turn_id": entry["turn_id"],
-                        "createdAt": entry["created_at"],
+                        "incident_id": e["incident_id"],
+                        "entry_id": e["entry_id"],
+                        "turn_id": e["turn_id"],
+                        "createdAt": e["created_at"],
                     }
                 )
-            elif role == "assistant" and not payload.get("tool_calls"):
+            elif role == "assistant" and not p.get("tool_calls"):
                 messages.append(
                     {
                         "role": "assistant",
-                        "content": entry["content"],
-                        "thinking": payload.get("thinking"),
-                        "tableDataList": payload.get("result_sets") or [],
-                        "chartList": payload.get("charts") or [],
-                        "incident_id": entry["incident_id"],
-                        "entry_id": entry["entry_id"],
-                        "turn_id": entry["turn_id"],
-                        "createdAt": entry["created_at"],
+                        "content": e["content"],
+                        "thinking": p.get("thinking"),
+                        "tableDataList": p.get("result_sets") or [],
+                        "chartList": p.get("charts") or [],
+                        "incident_id": e["incident_id"],
+                        "entry_id": e["entry_id"],
+                        "turn_id": e["turn_id"],
+                        "createdAt": e["created_at"],
                     }
                 )
         return messages
 
     def delete_conversation(self, conversation_id: str) -> int:
         with immediate_transaction(self.db_path) as conn:
-            entry_cur = conn.execute(
+            c1 = conn.execute(
                 "DELETE FROM session_entries WHERE conversation_id = ?", (conversation_id,)
-            )
-            conv_cur = conn.execute(
+            ).rowcount
+            c2 = conn.execute(
                 "DELETE FROM conversations WHERE conversation_id = ?", (conversation_id,)
-            )
-        return entry_cur.rowcount + conv_cur.rowcount
+            ).rowcount
+        return c1 + c2

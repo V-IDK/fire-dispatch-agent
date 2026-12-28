@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 import json
 import re
+import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -54,7 +56,6 @@ def _format_sse(event: str, payload: dict[str, Any]) -> str:
 
 
 def _render_synthetic_media_svg(meta: dict[str, Any]) -> str:
-    """Render an offline-safe synthetic SVG preview card for sandbox group-chat media."""
     title = html.escape(str(meta.get("filename") or meta.get("media_id") or "媒体附件"))
     sender = html.escape(f"{meta.get('sender_name', '')} ({meta.get('role_name', '')})".strip())
     inc_id = html.escape(str(meta.get("incident_id") or ""))
@@ -81,7 +82,7 @@ def _render_synthetic_media_svg(meta: dict[str, Any]) -> str:
         f'<text x="48" y="248" fill="#94a3b8" font-family="system-ui, sans-serif" '
         f'font-size="14">时间：{uploaded} ｜ 大小：{html.escape(size_txt)}</text>'
         '<text x="48" y="304" fill="#64748b" font-family="system-ui, sans-serif" '
-        'font-size="12">离线沙盒合成占位预览（无真实现场影像数据）</text>'
+        'font-size="12">沙盒合成占位预览（无真实现场影像数据）</text>'
         "</svg>"
     )
 
@@ -113,7 +114,6 @@ def create_app(
         try:
             yield
         finally:
-            await agent.aclose()
             agent.close()
 
     app = FastAPI(
@@ -121,7 +121,7 @@ def create_app(
         version=__version__,
         description=(
             "Unified pure-Python firefighting dispatch intake, verified initial reporting, "
-            "and multi-source command Q&A agent bridged by `incident_id`."
+            "and multi-source command Q&A agent."
         ),
         lifespan=lifespan,
     )
@@ -145,8 +145,7 @@ def create_app(
     app.state.agent = agent
 
     def _require_conversation(conversation_id: str) -> dict[str, Any]:
-        conv = repo.get_conversation(conversation_id)
-        if conv is None:
+        if (conv := repo.get_conversation(conversation_id)) is None:
             raise HTTPException(
                 status_code=404, detail=f"Conversation {conversation_id!r} not found."
             )
@@ -156,10 +155,10 @@ def create_app(
     def health() -> HealthResponse:
         return HealthResponse(
             status="ok",
-            mode=cfg.mode,
+            mode="live",
             version=__version__,
             db_path=str(resolved_db),
-            llm_model="offline-replay-v1" if cfg.is_offline else cfg.llm_model,
+            llm_model=cfg.llm_model,
             embeddings_enabled=cfg.embeddings_enabled,
             asr_backend=cfg.asr_backend,
             trace_enabled=cfg.trace_enabled,
@@ -174,9 +173,8 @@ def create_app(
             for path in sorted(fixtures_dir.glob("*.json")):
                 try:
                     raw = json.loads(path.read_text(encoding="utf-8"))
-                    case = raw.get("case") or {}
-                    turns = raw.get("turns") or []
-                    caller_first = next(
+                    case, turns = raw.get("case") or {}, raw.get("turns") or []
+                    first = next(
                         (
                             str(t.get("text") or "")
                             for t in turns
@@ -191,7 +189,7 @@ def create_app(
                             call_id=str(case.get("call_id") or ""),
                             cutoff_id=str(case.get("cutoff_id") or "end"),
                             turn_count=len(turns),
-                            preview=caller_first[:80],
+                            preview=first[:80],
                         )
                     )
                 except (OSError, ValueError):
@@ -234,8 +232,7 @@ def create_app(
                 status_code=502, detail=f"Upstream LLM gateway error: {exc}"
             ) from exc
 
-        view = result.get("view") or {}
-        report = result.get("report") or {}
+        view, report = result.get("view") or {}, result.get("report") or {}
         return IntakeResponse(
             incident_id=str(result["incident_id"]),
             call_id=str(result["call_id"]),
@@ -265,25 +262,20 @@ def create_app(
 
     @app.get("/api/incidents/{incident_id}")
     def get_incident_dossier(incident_id: str) -> dict[str, Any]:
-        clean_id = incident_id.strip()
-        if not clean_id:
+        clean = incident_id.strip()
+        if not clean:
             raise HTTPException(status_code=400, detail="incident_id must not be empty")
-        dossier = repo.get_incident_dossier(clean_id)
-        if dossier is None:
-            raise HTTPException(
-                status_code=404,
-                detail=f"Incident {clean_id!r} not found in upstream ledger or sandbox.",
-            )
+        if (dossier := repo.get_incident_dossier(clean)) is None:
+            raise HTTPException(status_code=404, detail=f"Incident {clean!r} not found.")
         return dossier
 
     @app.get("/media/{media_id}")
     def get_synthetic_media(media_id: str) -> Response:
-        clean_id = media_id.strip()
-        if not SAFE_ID_RE.fullmatch(clean_id) or ".." in clean_id:
+        clean = media_id.strip()
+        if not SAFE_ID_RE.fullmatch(clean) or ".." in clean:
             raise HTTPException(status_code=400, detail="Invalid media_id.")
-        meta = repo.get_group_media_metadata(clean_id)
-        if meta is None:
-            raise HTTPException(status_code=404, detail=f"Media {clean_id!r} not found.")
+        if (meta := repo.get_group_media_metadata(clean)) is None:
+            raise HTTPException(status_code=404, detail=f"Media {clean!r} not found.")
         return Response(content=_render_synthetic_media_svg(meta), media_type="image/svg+xml")
 
     @app.post("/api/chat", response_model=ChatResponse)
@@ -311,18 +303,42 @@ def create_app(
     @app.post("/api/chat/stream")
     async def chat_stream(req: ChatRequest) -> StreamingResponse:
         async def event_generator() -> AsyncIterator[str]:
-            with use_tracer(tracer):
+            loop = asyncio.get_running_loop()
+            queue: asyncio.Queue[str | None] = asyncio.Queue()
+            cancelled = threading.Event()
+
+            def _enqueue(item: str | None) -> None:
                 try:
-                    async for ev in agent.astream_query(
-                        req.query,
-                        incident_id=req.incident_id,
-                        conversation_id=req.conversation_id,
-                        user_id=req.user_id,
-                        leaf_id=req.leaf_id,
-                    ):
-                        yield _format_sse(ev.event_type, ev.data)
-                except Exception as exc:  # pragma: no cover - defensive SSE error frame
-                    yield _format_sse("error", {"error": str(exc), "message": str(exc)})
+                    loop.call_soon_threadsafe(queue.put_nowait, item)
+                except RuntimeError:
+                    pass
+
+            def _produce() -> None:
+                with use_tracer(tracer):
+                    try:
+                        for ev in agent.stream_query(
+                            req.query,
+                            incident_id=req.incident_id,
+                            conversation_id=req.conversation_id,
+                            user_id=req.user_id,
+                            leaf_id=req.leaf_id,
+                        ):
+                            if cancelled.is_set():
+                                break
+                            _enqueue(_format_sse(ev.event_type, ev.data))
+                    except Exception as exc:
+                        if not cancelled.is_set():
+                            _enqueue(_format_sse("error", {"error": str(exc), "message": str(exc)}))
+                    finally:
+                        _enqueue(None)
+
+            worker = threading.Thread(target=_produce, daemon=True)
+            worker.start()
+            try:
+                while (chunk := await queue.get()) is not None:
+                    yield chunk
+            finally:
+                cancelled.set()
 
         return StreamingResponse(
             event_generator(),
@@ -342,8 +358,7 @@ def create_app(
         return ConversationListResponse(conversations=convs, count=len(convs))
 
     @app.get(
-        "/api/conversations/{conversation_id}/messages",
-        response_model=ConversationMessagesResponse,
+        "/api/conversations/{conversation_id}/messages", response_model=ConversationMessagesResponse
     )
     def get_conversation_messages(
         conversation_id: str, leaf_id: str | None = Query(default=None)
@@ -381,13 +396,13 @@ def create_app(
         return tree
 
     @app.post("/api/conversations/{conversation_id}/compact")
-    async def compact_conversation(
+    def compact_conversation(
         conversation_id: str, req: CompactRequest | None = None
     ) -> dict[str, Any]:
         _require_conversation(conversation_id)
         body = req or CompactRequest()
         try:
-            return await agent.acompact_conversation(
+            return agent.compact_conversation(
                 conversation_id,
                 leaf_id=body.leaf_id,
                 custom_instructions=body.custom_instructions,
@@ -414,16 +429,9 @@ def create_app(
             conversation_id=conversation_id, deleted=deleted_rows > 0, deleted_rows=deleted_rows
         )
 
-    @app.post("/api/conversations/delete", response_model=ConversationDeleteResponse)
-    def delete_conversation_compat(
-        conversation_id: str = Query(..., min_length=1),
-    ) -> ConversationDeleteResponse:
-        return delete_conversation_rest(conversation_id)
-
     @app.get("/api/traces", response_model=TraceListResponse)
     def list_traces(
-        limit: int = Query(default=50, ge=1, le=500),
-        incident_id: str | None = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=500), incident_id: str | None = Query(default=None)
     ) -> TraceListResponse:
         traces = [
             TraceSummaryItem.model_validate(t)
@@ -433,17 +441,14 @@ def create_app(
 
     @app.get("/api/traces/{trace_id}")
     def get_trace_detail(trace_id: str) -> dict[str, Any]:
-        tree = tracer.store.get_trace_tree(trace_id.strip())
-        if tree is None:
+        if (tree := tracer.store.get_trace_tree(trace_id.strip())) is None:
             raise HTTPException(status_code=404, detail=f"Trace {trace_id!r} not found.")
         return tree
 
-    # Optional same-origin SPA static hosting when `web/dist/index.html` is built
     if has_web_ui:
         assets_dir = resolved_web_dist / "assets"
         if assets_dir.is_dir():
             app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="web_assets")
-
         index_html = resolved_web_dist / "index.html"
 
         @app.get("/{full_path:path}", include_in_schema=False)
