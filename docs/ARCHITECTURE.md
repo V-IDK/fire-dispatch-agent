@@ -8,7 +8,7 @@
 ## 1. Design Goals & Principles
 
 1. **Single Unified Pure-Python Runtime (`>=3.11`, Live-First)**: Unify upstream emergency call intake/admission/reporting and downstream command Q&A ReAct agent into one concise, synchronous pure-Python core (FastAPI streams sync SSE generators off the event loop via Starlette's threadpool — zero sync/async mirror duplication).
-2. **Zero External Platform Lock-In**: No Dify, Docker, intranet DBs, or vendor-locked SDKs. Any OpenAI-compatible `/chat/completions` (and optional `/embeddings`) endpoint works over pooled `httpx`.
+2. **Zero External Platform Lock-In**: No Dify, Docker, intranet DBs, or vendor-locked orchestration platforms. Any OpenAI-compatible `/chat/completions` (and optional `/embeddings`) endpoint works via the official `openai` Python SDK with configurable `base_url`.
 3. **Validate Once at External & LLM Boundaries**:
    - External user inputs (`task_input` A_v2 entry contract, HTTP fixture/media IDs) are validated once at system entry.
    - Non-deterministic LLM outputs are validated once at their output boundaries: same-cluster speaker roles, `extract_rows.1` compilation + 23-slot anti-hallucination red lines (`null != 0`, smoke ≠ confirmed fire, civilian/team separation), Arabic+Chinese numeral & district-in-address report checks, and `sqlglot` single-statement read-only SQL AST + table allowlist.
@@ -50,8 +50,8 @@
 │  Layer 1: Shared Foundation & Cross-Cutting Observability               │
 │     • config.py      — Typed `.env` settings (live OpenAI-compatible)   │
 │     • json_utils.py  — Canonical JSON, strict parser & StrictValidator  │
-│     • llm/           — Single sync `httpx` OpenAI gateway (retry/JSON   │
-│                        fallback/self-repair/SSE/embeddings)             │
+│     • llm/           — Thin `openai` SDK gateway (auto-retry/SSE + JSON │
+│                        fallback/self-repair/compat/embeddings)          │
 │     • knowledge/     — Dual BM25+vector retriever, disk cache & chunks  │
 │     • observability/ — Contextvars span tracer, ring store & JSONL      │
 └─────────────────────────────────────────────────────────────────────────┘
@@ -65,7 +65,7 @@
 |---|---|---|---|
 | `config.py` | Foundation | Pydantic Settings loader for `.env` (OpenAI-compatible URL/model/key, retry/JSON fallback, paths, tracing, optional embedding & ASR flags). | Never hardcode keys; redact keys in `repr()`/`safe_dump()`. |
 | `json_utils.py` | Foundation | Pure Layer 1 canonical JSON (`json_dumps_canonical`, `canonical_hash`), `strict_json_loads`, and `StrictValidator` (`bool != int`). | Zero upward dependencies. |
-| `llm/` | Foundation | Single synchronous `httpx` OpenAI-compatible client (connection pooling, exponential retry, `max_completion_tokens`/no-`temperature`/`stream_options` 400 auto-adaptation, `json_schema -> json_object -> none` fallback + self-repair, SSE streaming with `<think>` & parallel `tool_calls` guard, cross-origin embedding key isolation). | All LLM calls are traced via `observability/`; Layer 1 never imports Layer 2/3. |
+| `llm/` | Foundation | Thin wrapper over the official `openai` SDK (`OpenAI(base_url=...)`) handling connection pooling, retries, and SSE natively while adding `max_completion_tokens`/no-`temperature`/`stream_options` 400 auto-adaptation, `json_schema -> json_object -> none` fallback + self-repair, `<think>` & parallel `tool_calls` guard, and cross-origin embedding key isolation. | All LLM calls are traced via `observability/`; Layer 1 never imports Layer 2/3. |
 | `knowledge/` | Foundation | Pure-Python dual-path hybrid retriever (BM25 + batched semantic vector union fusion, locked atomic disk embedding cache, dead-endpoint circuit breaker, overlap chunking) over `SCENE`, `ALIAS`, `WRITING`, `CASE`, `SOP`, `SCHEMA_DICT`. | Deterministic `rule_id` deduplication via `dataset/document/segment/content_hash`. |
 | `observability/` | Cross-Cutting | Zero-dependency `contextvars` parent-child span tracer (`use_tracer` request isolation), secret redaction, bounded in-memory ring store (`/api/traces`), and optional JSONL export/hydration. | Auto-redacts secret keys and tokens (`Bearer`/`sk-`/URL creds). |
 | `intake/` | Upstream | `A_v2` `task_input` entry contract gate; optional 16kHz WAV/ASR; strict same-cluster speaker-role adjudication; single-pass `extract_rows.1` LLM output validator & whole-turn evidence materializer; multi-segment append-only prefix consistency check. | Validate LLM outputs once at boundary; cross-cluster role citations rejected; mixed clusters downgrade to `unknown`. |

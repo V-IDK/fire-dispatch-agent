@@ -12,7 +12,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-import httpx
+import openai
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
@@ -223,11 +223,11 @@ def create_app(
             )
         except (ValueError, AdmissionError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        except httpx.TimeoutException as exc:
+        except openai.APITimeoutError as exc:
             raise HTTPException(
                 status_code=504, detail=f"Upstream LLM request timed out: {exc}"
             ) from exc
-        except (httpx.HTTPError, ValidationError, RuntimeError) as exc:
+        except (openai.OpenAIError, ValidationError, RuntimeError) as exc:
             raise HTTPException(
                 status_code=502, detail=f"Upstream LLM gateway error: {exc}"
             ) from exc
@@ -290,11 +290,11 @@ def create_app(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except httpx.TimeoutException as exc:
+        except openai.APITimeoutError as exc:
             raise HTTPException(
                 status_code=504, detail=f"Upstream LLM request timed out: {exc}"
             ) from exc
-        except (httpx.HTTPError, ValidationError, RuntimeError) as exc:
+        except (openai.OpenAIError, ValidationError, RuntimeError) as exc:
             raise HTTPException(
                 status_code=502, detail=f"Upstream LLM gateway error: {exc}"
             ) from exc

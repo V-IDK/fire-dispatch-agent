@@ -65,7 +65,6 @@ class Settings(BaseSettings):
     llm_max_tokens: int = Field(default=4096, ge=1)
     llm_reasoning_effort: Literal["", "low", "medium", "high", "max"] = ""
     llm_max_retries: int = Field(default=2, ge=0, le=10)
-    llm_retry_base_delay: float = Field(default=0.5, ge=0.0, le=30.0)
     llm_json_mode: Literal["auto", "json_schema", "json_object", "none"] = "auto"
     llm_json_repair_retries: int = Field(default=1, ge=0, le=5)
 

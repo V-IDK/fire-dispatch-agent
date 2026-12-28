@@ -1,54 +1,33 @@
-"""Provider-agnostic OpenAI-compatible HTTP client (`httpx`) with retries, JSON repair & SSE."""
+"""Provider-agnostic OpenAI-compatible LLM gateway built on the official `openai` SDK."""
 
 from __future__ import annotations
 
 import json
-import random
 import re
 import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol
+from typing import Any, Literal
+from urllib.parse import urlsplit
 
-import httpx
+import openai
 from jsonschema import ValidationError
 
 from fire_dispatch_agent.config import Settings
 from fire_dispatch_agent.json_utils import StrictValidator, strict_json_loads
 from fire_dispatch_agent.observability import get_tracer
 
-_RETRYABLE_STATUS = frozenset({408, 429, 500, 502, 503, 504})
 _FALLBACK_STATUS = frozenset({400, 422})
-_RETRYABLE_EXCS = (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)
 _FENCED_JSON_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
 _THINK_RE = re.compile(r"<think>([\s\S]*?)</think>", re.IGNORECASE)
 _SCHEMA_HINT_MARKER = "[FDA_JSON_SCHEMA_HINT]"
 _JSON_OBJ_HINT_MARKER = "[FDA_JSON_OBJECT_HINT]"
 _STRICT_DISALLOWED = frozenset(
-    {
-        "minLength",
-        "maxLength",
-        "pattern",
-        "minItems",
-        "maxItems",
-        "uniqueItems",
-        "minimum",
-        "maximum",
-        "exclusiveMinimum",
-        "exclusiveMaximum",
-        "multipleOf",
-        "format",
-        "const",
-        "oneOf",
-        "not",
-        "patternProperties",
-        "propertyNames",
-        "contains",
-        "minProperties",
-        "maxProperties",
-    }
+    "minLength maxLength pattern minItems maxItems uniqueItems minimum maximum "
+    "exclusiveMinimum exclusiveMaximum multipleOf format const oneOf not "
+    "patternProperties propertyNames contains minProperties maxProperties".split()
 )
 
 
@@ -81,48 +60,6 @@ class StreamChunk:
     response: LLMResponse | None = None
 
 
-class LLMClient(Protocol):
-    def complete(
-        self,
-        messages: list[dict[str, Any]],
-        *,
-        stage: str = "generic",
-        tools: list[dict[str, Any]] | None = None,
-        json_schema: dict[str, Any] | None = None,
-        json_object: bool = False,
-        temperature: float | None = None,
-        max_tokens: int | None = None,
-        metadata: dict[str, Any] | None = None,
-    ) -> LLMResponse: ...
-
-    def complete_json(
-        self,
-        messages: list[dict[str, Any]],
-        *,
-        stage: str,
-        json_schema: dict[str, Any] | None = None,
-        temperature: float | None = None,
-        max_tokens: int | None = None,
-        metadata: dict[str, Any] | None = None,
-        post_validator: Callable[[Any], Any] | None = None,
-    ) -> Any: ...
-
-    def stream_complete(
-        self,
-        messages: list[dict[str, Any]],
-        *,
-        stage: str = "generic",
-        tools: list[dict[str, Any]] | None = None,
-        temperature: float | None = None,
-        max_tokens: int | None = None,
-        metadata: dict[str, Any] | None = None,
-    ) -> Iterator[StreamChunk]: ...
-
-    def embed(self, texts: list[str]) -> list[list[float]] | None: ...
-
-    def close(self) -> None: ...
-
-
 def _split_inline_think(text: str) -> tuple[str, str]:
     if "<think>" not in text.lower():
         return "", text
@@ -130,28 +67,38 @@ def _split_inline_think(text: str) -> tuple[str, str]:
     return ("\n".join(thoughts), _THINK_RE.sub("", text).strip()) if thoughts else ("", text)
 
 
+def _reasoning_of(obj: Any) -> str:
+    return str(getattr(obj, "reasoning_content", None) or getattr(obj, "reasoning", None) or "")
+
+
+def _status_error_text(exc: openai.APIStatusError) -> str:
+    resp = getattr(exc, "response", None)
+    return str(getattr(resp, "text", None) or exc or "").strip()
+
+
+def _check_model_error(obj: Any) -> None:
+    extra = getattr(obj, "model_extra", None)
+    if isinstance(extra, dict) and extra.get("error"):
+        err = extra["error"]
+        msg = err.get("message") if isinstance(err, dict) else str(err)
+        raise RuntimeError(f"Provider API error: {msg}")
+
+
 def _parse_json_block(text: str) -> Any:
-    """Extract a JSON object/array from raw text, `<think>`-prefixed text, or Markdown fences."""
+    """Extract JSON from raw text, `<think>`-prefixed text, or Markdown fences."""
     _, cleaned = _split_inline_think(text)
     s = cleaned.strip()
-    if s.startswith(("{", "[")):
-        try:
-            return strict_json_loads(s)
-        except ValueError:
-            pass
-    for block in _FENCED_JSON_RE.findall(s):
-        if block.strip():
-            try:
-                return strict_json_loads(block.strip())
-            except ValueError:
-                continue
+    candidates: list[str] = [s] if s.startswith(("{", "[")) else []
+    candidates.extend(b.strip() for b in _FENCED_JSON_RE.findall(s) if b.strip())
     for open_ch, close_ch in (("{", "}"), ("[", "]")):
         start, end = s.find(open_ch), s.rfind(close_ch)
         if 0 <= start < end:
-            try:
-                return strict_json_loads(s[start : end + 1].strip())
-            except ValueError:
-                continue
+            candidates.append(s[start : end + 1].strip())
+    for cand in candidates:
+        try:
+            return strict_json_loads(cand)
+        except ValueError:
+            continue
     decoder = json.JSONDecoder()
     for idx, ch in enumerate(s):
         if ch in "{[":
@@ -163,16 +110,9 @@ def _parse_json_block(text: str) -> Any:
     return strict_json_loads(s)
 
 
-def _check_provider_error(data: Any) -> None:
-    if isinstance(data, dict) and data.get("error"):
-        err = data["error"]
-        msg = err.get("message") if isinstance(err, dict) else str(err)
-        raise RuntimeError(f"Provider API error: {msg}")
-
-
-def _detect_param_compat_400(body_text: str, payload: dict[str, Any]) -> tuple[bool, bool]:
-    body = (body_text or "").lower()
-    need_mct = "max_tokens" in payload and (
+def _detect_param_compat_400(body_text: str, kwargs: dict[str, Any]) -> tuple[bool, bool]:
+    body = body_text.lower()
+    need_mct = "max_tokens" in kwargs and (
         "max_completion_tokens" in body
         or (
             "max_tokens" in body
@@ -180,7 +120,7 @@ def _detect_param_compat_400(body_text: str, payload: dict[str, Any]) -> tuple[b
         )
     )
     need_no_temp = (
-        "temperature" in payload
+        "temperature" in kwargs
         and "temperature" in body
         and any(
             t in body
@@ -196,32 +136,18 @@ def _detect_param_compat_400(body_text: str, payload: dict[str, Any]) -> tuple[b
     return need_mct, need_no_temp
 
 
-def _retry_delay(attempt: int, base: float, response: httpx.Response | None = None) -> float:
-    if base <= 0.0:
-        return 0.0
-    if response is not None and (ra := response.headers.get("Retry-After")):
-        try:
-            val = float(ra.strip())
-            if val >= 0.0:
-                return min(30.0, max(base, val))
-        except ValueError:
-            pass
-    return min(30.0, base * (2 ** max(0, attempt - 1)) * random.uniform(0.8, 1.2))
-
-
-def _parse_usage(raw: dict[str, Any] | None) -> dict[str, int]:
-    u = raw or {}
-    details = u.get("completion_tokens_details")
-    reasoning = (
-        int(details.get("reasoning_tokens") or 0)
-        if isinstance(details, dict) and details.get("reasoning_tokens") is not None
-        else int(u.get("reasoning_tokens") or 0)
-    )
+def _parse_usage(usage: Any) -> dict[str, int]:
+    if usage is None:
+        return empty_usage()
+    details = getattr(usage, "completion_tokens_details", None)
+    reasoning = getattr(details, "reasoning_tokens", None)
+    if reasoning is None:
+        reasoning = getattr(usage, "reasoning_tokens", 0)
     return {
-        "input_tokens": int(u.get("prompt_tokens") or 0),
-        "output_tokens": int(u.get("completion_tokens") or 0),
-        "reasoning_tokens": reasoning,
-        "total_tokens": int(u.get("total_tokens") or 0),
+        "input_tokens": int(getattr(usage, "prompt_tokens", 0) or 0),
+        "output_tokens": int(getattr(usage, "completion_tokens", 0) or 0),
+        "reasoning_tokens": int(reasoning or 0),
+        "total_tokens": int(getattr(usage, "total_tokens", 0) or 0),
     }
 
 
@@ -269,8 +195,8 @@ def _is_openai_strict_compatible(schema: Any) -> bool:
     return True
 
 
-def _is_schema_specific_400(exc: httpx.HTTPStatusError) -> bool:
-    body = (exc.response.text or "").lower()
+def _is_schema_specific_400(exc: openai.APIStatusError) -> bool:
+    body = _status_error_text(exc).lower()
     if ("not supported" in body or "unsupported" in body) and any(
         t in body for t in ("response_format", "json_schema", "json_object")
     ):
@@ -307,124 +233,45 @@ def _format_val_err(exc: Exception) -> str:
     return f"JSON 解析失败：{exc}" if isinstance(exc, json.JSONDecodeError) else f"校验失败：{exc}"
 
 
-class _StreamAssembler:
-    """Incrementally assembles OpenAI SSE frames into `StreamChunk`s and final `LLMResponse`."""
+def _auth_kwargs(api_key: str) -> dict[str, Any]:
+    """Explicitly omit `Authorization` when targeting unauthenticated local servers."""
+    return {} if api_key else {"extra_headers": {"Authorization": openai.Omit()}}
 
-    def __init__(self, default_model: str) -> None:
-        self.model = default_model
-        self.content_parts: list[str] = []
-        self.reasoning_parts: list[str] = []
-        self.tool_buffers: dict[int, dict[str, str]] = {}
-        self.usage = empty_usage()
-        self.done = False
-        self.finish_reason: str | None = None
 
-    @property
-    def is_complete(self) -> bool:
-        return self.done or self.finish_reason is not None
-
-    def feed_line(self, raw_line: str) -> list[StreamChunk]:
-        line = raw_line.strip()
-        if not line.startswith("data:"):
-            return []
-        payload_text = line[5:].strip()
-        if not payload_text:
-            return []
-        if payload_text == "[DONE]":
-            self.done = True
-            return []
-        try:
-            frame = json.loads(payload_text)
-        except json.JSONDecodeError:
-            return []
-        if not isinstance(frame, dict):
-            return []
-        _check_provider_error(frame)
-        if frame.get("model"):
-            self.model = str(frame["model"])
-        if frame.get("usage"):
-            self.usage = _parse_usage(frame["usage"])
-        choices = frame.get("choices") or []
-        if not choices or not isinstance(choices[0], dict):
-            return []
-        choice = choices[0]
-        if choice.get("finish_reason") is not None:
-            self.finish_reason = str(choice["finish_reason"])
-        delta = choice.get("delta")
-        if not isinstance(delta, dict):
-            return []
-
-        emitted: list[StreamChunk] = []
-        if r_delta := (delta.get("reasoning_content") or delta.get("reasoning") or ""):
-            text = str(r_delta)
-            self.reasoning_parts.append(text)
-            emitted.append(StreamChunk(event_type="reasoning", delta=text))
-        if c_delta := (delta.get("content") or ""):
-            text = str(c_delta)
-            self.content_parts.append(text)
-            emitted.append(StreamChunk(event_type="content", delta=text))
-
-        for tc in delta.get("tool_calls") or []:
-            if not isinstance(tc, dict):
-                continue
-            raw_idx, inc_id = tc.get("index"), str(tc.get("id") or "")
-            if raw_idx is not None:
-                idx = int(raw_idx)
-                if (
-                    inc_id
-                    and idx in self.tool_buffers
-                    and self.tool_buffers[idx]["id"]
-                    and self.tool_buffers[idx]["id"] != inc_id
-                ):
-                    idx = max(self.tool_buffers) + 1
-            else:
-                idx = (
-                    len(self.tool_buffers)
-                    if (inc_id or not self.tool_buffers)
-                    else max(self.tool_buffers)
-                )
-            buf = self.tool_buffers.setdefault(idx, {"id": "", "name": "", "arguments": ""})
-            if inc_id:
-                buf["id"] = inc_id
-            if isinstance(fn := tc.get("function"), dict):
-                if fn.get("name"):
-                    buf["name"] += str(fn["name"])
-                if fn.get("arguments"):
-                    buf["arguments"] += str(fn["arguments"])
-        return emitted
-
-    def build_response(self, latency_ms: float) -> LLMResponse:
-        tool_calls = [
-            ToolCallRequest(
-                id=buf["id"] or f"call_{uuid.uuid4().hex[:8]}",
-                name=buf["name"],
-                arguments=_parse_tool_args(buf["arguments"]),
-            )
-            for _, buf in sorted(self.tool_buffers.items())
-        ]
-        content, reasoning = "".join(self.content_parts), "".join(self.reasoning_parts)
-        if not reasoning and content:
-            inline_r, content = _split_inline_think(content)
-            if inline_r:
-                reasoning = inline_r
-        return LLMResponse(
-            content=content,
-            reasoning_content=reasoning,
-            tool_calls=tool_calls,
-            usage=dict(self.usage),
-            model=self.model,
-            latency_ms=latency_ms,
-            finish_reason=self.finish_reason,
-        )
+def _finalize_response(
+    *,
+    content: str,
+    reasoning: str,
+    tool_calls: list[ToolCallRequest],
+    usage: dict[str, int],
+    model: str,
+    latency_ms: float,
+    finish_reason: str | None,
+) -> LLMResponse:
+    if not reasoning and content:
+        inline_r, content = _split_inline_think(content)
+        if inline_r:
+            reasoning = inline_r
+    return LLMResponse(
+        content=content,
+        reasoning_content=reasoning,
+        tool_calls=tool_calls,
+        usage=usage,
+        model=model,
+        latency_ms=latency_ms,
+        finish_reason=finish_reason,
+    )
 
 
 class OpenAICompatibleClient:
-    """Pooled synchronous OpenAI-compatible `/chat/completions` & `/embeddings` client."""
+    """Pooled synchronous OpenAI-compatible gateway backed by `openai.OpenAI`."""
 
-    def __init__(self, settings: Settings, *, http_client: httpx.Client | None = None) -> None:
+    def __init__(self, settings: Settings, *, http_client: Any | None = None) -> None:
         self.settings = settings
-        self._http = http_client
+        self._http_client = http_client
         self._owns_http = http_client is None
+        self._chat_sdk: openai.OpenAI | None = None
+        self._embed_sdk: openai.OpenAI | None = None
         self._lock = threading.RLock()
         self._effective_json_mode: str | None = None
         self._supports_stream_options = True
@@ -433,9 +280,10 @@ class OpenAICompatibleClient:
 
     def close(self) -> None:
         with self._lock:
-            if self._owns_http and self._http is not None:
-                self._http.close()
-                self._http = None
+            for sdk in (self._chat_sdk, self._embed_sdk):
+                if self._owns_http and sdk is not None:
+                    sdk.close()
+            self._chat_sdk = self._embed_sdk = None
 
     def __enter__(self) -> OpenAICompatibleClient:
         return self
@@ -443,23 +291,43 @@ class OpenAICompatibleClient:
     def __exit__(self, *_: Any) -> None:
         self.close()
 
-    def _client(self) -> httpx.Client:
+    def _make_sdk(
+        self, *, base_url: str, api_key: str, max_retries: int, timeout: Any
+    ) -> openai.OpenAI:
+        kwargs: dict[str, Any] = {
+            "api_key": api_key or "no-key",
+            "base_url": base_url,
+            "max_retries": max_retries,
+            "timeout": timeout,
+        }
+        if self._http_client is not None:
+            kwargs["http_client"] = self._http_client
+        return openai.OpenAI(**kwargs)
+
+    def _chat_client(self) -> openai.OpenAI:
         with self._lock:
-            if self._http is None:
-                self._http = httpx.Client(
+            if self._chat_sdk is None:
+                self._chat_sdk = self._make_sdk(
+                    base_url=self.settings.llm_base_url,
+                    api_key=self.settings.llm_api_key,
+                    max_retries=self.settings.llm_max_retries,
                     timeout=self.settings.llm_timeout_seconds,
-                    limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
                 )
-            return self._http
+            return self._chat_sdk
 
-    @staticmethod
-    def _headers(api_key: str) -> dict[str, str]:
-        headers = {"Content-Type": "application/json"}
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
-        return headers
+    def _embed_client(self, api_key: str) -> openai.OpenAI:
+        with self._lock:
+            if self._embed_sdk is None:
+                t = min(15.0, self.settings.llm_timeout_seconds)
+                self._embed_sdk = self._make_sdk(
+                    base_url=self.settings.embedding_base_url,
+                    api_key=api_key,
+                    max_retries=0,
+                    timeout=openai.Timeout(t, connect=min(3.0, t)),
+                )
+            return self._embed_sdk
 
-    def _build_payload(
+    def _build_kwargs(
         self,
         messages: list[dict[str, Any]],
         *,
@@ -471,30 +339,27 @@ class OpenAICompatibleClient:
         max_tokens: int | None = None,
         stream: bool = False,
         include_usage: bool = False,
-        use_mct: bool | None = None,
-        no_temp: bool | None = None,
+        use_mct: bool = False,
+        no_temp: bool = False,
     ) -> dict[str, Any]:
-        with self._lock:
-            mct = self._use_max_completion_tokens if use_mct is None else use_mct
-            omit_t = self._omit_temperature if no_temp is None else no_temp
-        payload: dict[str, Any] = {
+        kwargs: dict[str, Any] = {
             "model": self.settings.llm_model,
             "messages": messages,
-            "max_completion_tokens" if mct else "max_tokens": (
+            "max_completion_tokens" if use_mct else "max_tokens": (
                 self.settings.llm_max_tokens if max_tokens is None else max_tokens
             ),
+            **_auth_kwargs(self.settings.llm_api_key),
         }
-        if not omit_t:
-            payload["temperature"] = (
+        if not no_temp:
+            kwargs["temperature"] = (
                 self.settings.llm_temperature if temperature is None else temperature
             )
         if self.settings.llm_reasoning_effort:
-            payload["reasoning_effort"] = self.settings.llm_reasoning_effort
+            kwargs["reasoning_effort"] = self.settings.llm_reasoning_effort
         if tools:
-            payload["tools"] = tools
-            payload["tool_choice"] = "auto"
+            kwargs["tools"], kwargs["tool_choice"] = tools, "auto"
         if json_schema is not None:
-            payload["response_format"] = {
+            kwargs["response_format"] = {
                 "type": "json_schema",
                 "json_schema": {
                     "name": f"{stage}_output",
@@ -503,56 +368,14 @@ class OpenAICompatibleClient:
                 },
             }
         elif json_object:
-            payload["response_format"] = {"type": "json_object"}
+            kwargs["response_format"] = {"type": "json_object"}
         if stream:
-            payload["stream"] = True
+            kwargs["stream"] = True
             if include_usage:
-                payload["stream_options"] = {"include_usage": True}
-        return payload
+                kwargs["stream_options"] = {"include_usage": True}
+        return kwargs
 
-    def _post_with_retry(
-        self,
-        *,
-        url: str,
-        api_key: str,
-        payload: dict[str, Any],
-        max_retries: int | None = None,
-        timeout: float | httpx.Timeout | None = None,
-    ) -> tuple[dict[str, Any], float]:
-        client = self._client()
-        max_attempts = 1 + (
-            self.settings.llm_max_retries if max_retries is None else max(0, max_retries)
-        )
-        eff_timeout = self.settings.llm_timeout_seconds if timeout is None else timeout
-        headers = self._headers(api_key)
-        for attempt in range(1, max_attempts + 1):
-            started = time.perf_counter()
-            try:
-                resp = client.post(url, headers=headers, json=payload, timeout=eff_timeout)
-                resp.raise_for_status()
-                body = resp.json()
-                _check_provider_error(body)
-                return body, (time.perf_counter() - started) * 1000.0
-            except Exception as exc:
-                retryable = attempt < max_attempts and (
-                    isinstance(exc, _RETRYABLE_EXCS)
-                    or (
-                        isinstance(exc, httpx.HTTPStatusError)
-                        and exc.response.status_code in _RETRYABLE_STATUS
-                    )
-                )
-                if not retryable:
-                    raise
-                delay = _retry_delay(
-                    attempt,
-                    self.settings.llm_retry_base_delay,
-                    exc.response if isinstance(exc, httpx.HTTPStatusError) else None,
-                )
-                if delay > 0.0:
-                    time.sleep(delay)
-        raise AssertionError("unreachable")
-
-    def _complete_raw(
+    def _create_with_compat(
         self,
         messages: list[dict[str, Any]],
         *,
@@ -562,12 +385,18 @@ class OpenAICompatibleClient:
         json_object: bool = False,
         temperature: float | None = None,
         max_tokens: int | None = None,
-    ) -> LLMResponse:
+        stream: bool = False,
+    ) -> tuple[Any, float]:
+        """Call `chat.completions.create` with 400/422 param & `stream_options` auto-adaptation."""
+        sdk = self._chat_client()
         with self._lock:
-            use_mct, no_temp = self._use_max_completion_tokens, self._omit_temperature
-        adapted_mct = adapted_temp = False
-        for _ in range(3):
-            payload = self._build_payload(
+            use_mct = self._use_max_completion_tokens
+            no_temp = self._omit_temperature
+            include_usage = stream and self._supports_stream_options
+        adapted_mct = adapted_temp = retried_no_opts = False
+
+        for _ in range(4):
+            kwargs = self._build_kwargs(
                 messages,
                 stage=stage,
                 tools=tools,
@@ -575,56 +404,37 @@ class OpenAICompatibleClient:
                 json_object=json_object,
                 temperature=temperature,
                 max_tokens=max_tokens,
+                stream=stream,
+                include_usage=include_usage,
                 use_mct=use_mct,
                 no_temp=no_temp,
             )
+            started = time.perf_counter()
             try:
-                data, elapsed = self._post_with_retry(
-                    url=f"{self.settings.llm_base_url}/chat/completions",
-                    api_key=self.settings.llm_api_key,
-                    payload=payload,
-                )
-            except httpx.HTTPStatusError as exc:
-                if exc.response.status_code in _FALLBACK_STATUS:
-                    need_mct, need_no_temp = _detect_param_compat_400(exc.response.text, payload)
+                res = sdk.chat.completions.create(**kwargs)
+            except openai.APIStatusError as exc:
+                if exc.status_code in _FALLBACK_STATUS:
+                    need_mct, need_no_temp = _detect_param_compat_400(
+                        _status_error_text(exc), kwargs
+                    )
                     if (need_mct and not use_mct) or (need_no_temp and not no_temp):
-                        if need_mct:
-                            use_mct, adapted_mct = True, True
-                        if need_no_temp:
-                            no_temp, adapted_temp = True, True
+                        use_mct, adapted_mct = use_mct or need_mct, adapted_mct or need_mct
+                        no_temp, adapted_temp = (
+                            no_temp or need_no_temp,
+                            adapted_temp or need_no_temp,
+                        )
+                        continue
+                    if stream and include_usage and not retried_no_opts:
+                        include_usage, retried_no_opts = False, True
                         continue
                 raise
-            if adapted_mct or adapted_temp:
+            if adapted_mct or adapted_temp or retried_no_opts:
                 with self._lock:
                     self._use_max_completion_tokens |= adapted_mct
                     self._omit_temperature |= adapted_temp
-            choice = (data.get("choices") or [{}])[0]
-            msg = choice.get("message") if isinstance(choice.get("message"), dict) else {}
-            content = msg.get("content") or ""
-            reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
-            if not reasoning and content:
-                inline_r, content = _split_inline_think(content)
-                if inline_r:
-                    reasoning = inline_r
-            tool_calls = [
-                ToolCallRequest(
-                    id=str(tc.get("id") or f"call_{uuid.uuid4().hex[:8]}"),
-                    name=str((tc.get("function") or {}).get("name") or ""),
-                    arguments=_parse_tool_args((tc.get("function") or {}).get("arguments")),
-                )
-                for tc in (msg.get("tool_calls") or [])
-                if isinstance(tc, dict)
-            ]
-            raw_fr = choice.get("finish_reason")
-            return LLMResponse(
-                content=content,
-                reasoning_content=reasoning,
-                tool_calls=tool_calls,
-                usage=_parse_usage(data.get("usage")),
-                model=str(data.get("model") or self.settings.llm_model),
-                latency_ms=elapsed,
-                finish_reason=str(raw_fr) if raw_fr is not None else None,
-            )
+                    if retried_no_opts:
+                        self._supports_stream_options = False
+            return res, started
         raise AssertionError("unreachable")
 
     def _record_span_usage(
@@ -637,18 +447,62 @@ class OpenAICompatibleClient:
         content: str,
         extra: dict[str, Any] | None = None,
     ) -> None:
-        attrs: dict[str, Any] = {
-            "llm.model": model,
-            "llm.reasoning_effort": self.settings.llm_reasoning_effort or None,
-            "llm.input_tokens": usage["input_tokens"],
-            "llm.output_tokens": usage["output_tokens"],
-            "llm.reasoning_tokens": usage["reasoning_tokens"],
-            "llm.reasoning_chars": reasoning_chars,
-            "llm.total_tokens": usage["total_tokens"],
-            **(extra or {}),
-        }
-        span.set_attributes(attrs)
+        span.set_attributes(
+            {
+                "llm.model": model,
+                "llm.reasoning_effort": self.settings.llm_reasoning_effort or None,
+                "llm.input_tokens": usage["input_tokens"],
+                "llm.output_tokens": usage["output_tokens"],
+                "llm.reasoning_tokens": usage["reasoning_tokens"],
+                "llm.reasoning_chars": reasoning_chars,
+                "llm.total_tokens": usage["total_tokens"],
+                **(extra or {}),
+            }
+        )
         span.set_content_attribute("llm.response_preview", content)
+
+    def _complete_raw(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        stage: str,
+        tools: list[dict[str, Any]] | None = None,
+        json_schema: dict[str, Any] | None = None,
+        json_object: bool = False,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> LLMResponse:
+        raw, started = self._create_with_compat(
+            messages,
+            stage=stage,
+            tools=tools,
+            json_schema=json_schema,
+            json_object=json_object,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+        _check_model_error(raw)
+        choice = raw.choices[0] if raw.choices else None
+        msg = choice.message if choice is not None else None
+        tool_calls = [
+            ToolCallRequest(
+                id=str(tc.id or f"call_{uuid.uuid4().hex[:8]}"),
+                name=str(tc.function.name or ""),
+                arguments=_parse_tool_args(tc.function.arguments),
+            )
+            for tc in ((msg.tool_calls or []) if msg is not None else [])
+            if getattr(tc, "function", None) is not None
+        ]
+        raw_fr = choice.finish_reason if choice is not None else None
+        return _finalize_response(
+            content=(msg.content or "") if msg is not None else "",
+            reasoning=_reasoning_of(msg) if msg is not None else "",
+            tool_calls=tool_calls,
+            usage=_parse_usage(raw.usage),
+            model=str(raw.model or self.settings.llm_model),
+            latency_ms=(time.perf_counter() - started) * 1000.0,
+            finish_reason=str(raw_fr) if raw_fr is not None else None,
+        )
 
     def complete(
         self,
@@ -660,19 +514,14 @@ class OpenAICompatibleClient:
         json_object: bool = False,
         temperature: float | None = None,
         max_tokens: int | None = None,
-        metadata: dict[str, Any] | None = None,
     ) -> LLMResponse:
-        del metadata
-        with get_tracer().start_span(
-            "llm.complete",
-            kind="llm",
-            attributes={
-                "llm.stage": stage,
-                "llm.model": self.settings.llm_model,
-                "llm.has_tools": bool(tools),
-                "llm.message_count": len(messages),
-            },
-        ) as span:
+        attrs = {
+            "llm.stage": stage,
+            "llm.model": self.settings.llm_model,
+            "llm.has_tools": bool(tools),
+            "llm.message_count": len(messages),
+        }
+        with get_tracer().start_span("llm.complete", kind="llm", attributes=attrs) as span:
             res = self._complete_raw(
                 messages,
                 stage=stage,
@@ -718,11 +567,10 @@ class OpenAICompatibleClient:
 
         schema_specific = False
         for idx, mode in enumerate(modes):
-            needs_hint = json_schema is not None and (
-                idx > 0 or mode != "json_schema" or not _is_openai_strict_compatible(json_schema)
-            )
             call_msgs = messages
-            if needs_hint and json_schema is not None:
+            if json_schema is not None and (
+                idx > 0 or mode != "json_schema" or not _is_openai_strict_compatible(json_schema)
+            ):
                 schema_txt = json.dumps(json_schema, ensure_ascii=False, separators=(",", ":"))
                 call_msgs = _inject_system_hint(
                     messages,
@@ -748,8 +596,8 @@ class OpenAICompatibleClient:
                     temperature=temperature,
                     max_tokens=max_tokens,
                 )
-            except httpx.HTTPStatusError as exc:
-                if exc.response.status_code in _FALLBACK_STATUS and idx + 1 < len(modes):
+            except openai.APIStatusError as exc:
+                if exc.status_code in _FALLBACK_STATUS and idx + 1 < len(modes):
                     schema_specific |= _is_schema_specific_400(exc)
                     continue
                 raise
@@ -767,27 +615,20 @@ class OpenAICompatibleClient:
         json_schema: dict[str, Any] | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
-        metadata: dict[str, Any] | None = None,
         post_validator: Callable[[Any], Any] | None = None,
     ) -> Any:
         """Request structured JSON with mode fallback, schema validation & self-repair."""
-        del metadata
         validator = StrictValidator(json_schema) if json_schema is not None else None
         work_msgs = [dict(m) for m in messages]
         max_repairs = self.settings.llm_json_repair_retries
-        totals = empty_usage()
-        reason_chars = 0
-
-        with get_tracer().start_span(
-            "llm.complete_json",
-            kind="llm",
-            attributes={
-                "llm.stage": stage,
-                "llm.model": self.settings.llm_model,
-                "llm.has_schema": json_schema is not None,
-                "llm.message_count": len(messages),
-            },
-        ) as span:
+        totals, reason_chars = empty_usage(), 0
+        attrs = {
+            "llm.stage": stage,
+            "llm.model": self.settings.llm_model,
+            "llm.has_schema": json_schema is not None,
+            "llm.message_count": len(messages),
+        }
+        with get_tracer().start_span("llm.complete_json", kind="llm", attributes=attrs) as span:
             for repair_idx in range(max_repairs + 1):
                 resp, mode = self._complete_json_with_fallback(
                     work_msgs,
@@ -842,21 +683,21 @@ class OpenAICompatibleClient:
                         if resp.finish_reason == "length"
                         else ""
                     )
-                    work_msgs.append(
-                        {
-                            "role": "assistant",
-                            "content": resp.content if resp.content.strip() else "(空输出)",
-                        }
-                    )
-                    work_msgs.append(
-                        {
-                            "role": "user",
-                            "content": (
-                                f"上一次输出的 JSON 未通过校验（{_format_val_err(exc)}）。{trunc}"
-                                "请修正错误并仅输出一个严格合法的 JSON，"
-                                "不要附加任何解释或多余字符。"
-                            ),
-                        }
+                    work_msgs.extend(
+                        [
+                            {
+                                "role": "assistant",
+                                "content": resp.content if resp.content.strip() else "(空输出)",
+                            },
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"上一次输出的 JSON 未通过校验（{_format_val_err(exc)}）。"
+                                    f"{trunc}请修正错误并仅输出一个严格合法的 JSON，"
+                                    "不要附加任何解释或多余字符。"
+                                ),
+                            },
+                        ]
                     )
         raise AssertionError("unreachable")
 
@@ -868,153 +709,135 @@ class OpenAICompatibleClient:
         tools: list[dict[str, Any]] | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
-        metadata: dict[str, Any] | None = None,
     ) -> Iterator[StreamChunk]:
-        """Stream OpenAI SSE chat completion chunks with retry & compatibility fallback."""
-        del metadata
-        client = self._client()
-        url = f"{self.settings.llm_base_url}/chat/completions"
-        headers = self._headers(self.settings.llm_api_key)
-        max_attempts = 1 + self.settings.llm_max_retries
-        with self._lock:
-            include_usage = self._supports_stream_options
-            use_mct, no_temp = self._use_max_completion_tokens, self._omit_temperature
-        adapted_mct = adapted_temp = retried_no_opts = False
+        """Stream OpenAI SSE chat completion chunks via `openai` SDK with compat fallback."""
+        attrs = {
+            "llm.stage": stage,
+            "llm.model": self.settings.llm_model,
+            "llm.stream": True,
+            "llm.has_tools": bool(tools),
+            "llm.message_count": len(messages),
+        }
+        with get_tracer().start_span("llm.stream_complete", kind="llm", attributes=attrs) as span:
+            stream, started = self._create_with_compat(
+                messages,
+                stage=stage,
+                tools=tools,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                stream=True,
+            )
+            model, usage, finish_reason = self.settings.llm_model, empty_usage(), None
+            content_parts: list[str] = []
+            reasoning_parts: list[str] = []
+            tool_buffers: dict[int, dict[str, str]] = {}
 
-        with get_tracer().start_span(
-            "llm.stream_complete",
-            kind="llm",
-            attributes={
-                "llm.stage": stage,
-                "llm.model": self.settings.llm_model,
-                "llm.stream": True,
-                "llm.has_tools": bool(tools),
-                "llm.message_count": len(messages),
-            },
-        ) as span:
-            attempt = 1
-            while True:
-                payload = self._build_payload(
-                    messages,
-                    stage=stage,
-                    tools=tools,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    stream=True,
-                    include_usage=include_usage,
-                    use_mct=use_mct,
-                    no_temp=no_temp,
-                )
-                started = time.perf_counter()
-                yielded_any = False
-                assembler = _StreamAssembler(self.settings.llm_model)
-                try:
-                    with client.stream(
-                        "POST",
-                        url,
-                        headers=headers,
-                        json=payload,
-                        timeout=self.settings.llm_timeout_seconds,
-                    ) as resp:
-                        if resp.status_code >= 400:
-                            resp.read()
-                        if resp.status_code in _FALLBACK_STATUS:
-                            need_mct, need_no_temp = _detect_param_compat_400(resp.text, payload)
-                            if (need_mct and not use_mct) or (need_no_temp and not no_temp):
-                                if need_mct:
-                                    use_mct, adapted_mct = True, True
-                                if need_no_temp:
-                                    no_temp, adapted_temp = True, True
-                                continue
-                            if include_usage and not retried_no_opts:
-                                include_usage, retried_no_opts = False, True
-                                continue
-                        resp.raise_for_status()
-                        if retried_no_opts or adapted_mct or adapted_temp:
-                            with self._lock:
-                                if retried_no_opts:
-                                    self._supports_stream_options = False
-                                self._use_max_completion_tokens |= adapted_mct
-                                self._omit_temperature |= adapted_temp
-                        for line in resp.iter_lines():
-                            for chunk in assembler.feed_line(line):
-                                yielded_any = True
-                                yield chunk
-                            if assembler.done:
-                                break
-                    if not assembler.is_complete:
-                        raise httpx.RemoteProtocolError(
-                            "Incomplete SSE stream: closed before [DONE] or finish_reason"
-                        )
-                    final_resp = assembler.build_response((time.perf_counter() - started) * 1000.0)
-                    self._record_span_usage(
-                        span,
-                        final_resp.usage,
-                        reasoning_chars=len(final_resp.reasoning_content),
-                        model=final_resp.model,
-                        content=final_resp.content,
-                        extra={
-                            "llm.attempts": attempt,
-                            "llm.tool_call_count": len(final_resp.tool_calls),
-                        },
-                    )
-                    yield StreamChunk(event_type="final", response=final_resp)
-                    return
-                except Exception as exc:
-                    retryable = (
-                        not yielded_any
-                        and attempt < max_attempts
-                        and (
-                            isinstance(exc, _RETRYABLE_EXCS)
-                            or (
-                                isinstance(exc, httpx.HTTPStatusError)
-                                and exc.response.status_code in _RETRYABLE_STATUS
+            with stream:
+                for chunk in stream:
+                    _check_model_error(chunk)
+                    if chunk.model:
+                        model = str(chunk.model)
+                    if chunk.usage is not None:
+                        usage = _parse_usage(chunk.usage)
+                    if not chunk.choices:
+                        continue
+                    choice = chunk.choices[0]
+                    if choice.finish_reason is not None:
+                        finish_reason = str(choice.finish_reason)
+                    delta = choice.delta
+                    if delta is None:
+                        continue
+                    if r_delta := _reasoning_of(delta):
+                        reasoning_parts.append(r_delta)
+                        yield StreamChunk(event_type="reasoning", delta=r_delta)
+                    if c_delta := (delta.content or ""):
+                        content_parts.append(c_delta)
+                        yield StreamChunk(event_type="content", delta=c_delta)
+                    for tc in delta.tool_calls or []:
+                        raw_idx, inc_id = tc.index, str(tc.id or "")
+                        if raw_idx is not None:
+                            idx = int(raw_idx)
+                            if (
+                                inc_id
+                                and idx in tool_buffers
+                                and tool_buffers[idx]["id"]
+                                and tool_buffers[idx]["id"] != inc_id
+                            ):
+                                idx = max(tool_buffers) + 1
+                        else:
+                            idx = (
+                                len(tool_buffers)
+                                if (inc_id or not tool_buffers)
+                                else max(tool_buffers)
                             )
-                        )
-                    )
-                    if not retryable:
-                        raise
-                    delay = _retry_delay(
-                        attempt,
-                        self.settings.llm_retry_base_delay,
-                        exc.response if isinstance(exc, httpx.HTTPStatusError) else None,
-                    )
-                    if delay > 0.0:
-                        time.sleep(delay)
-                    attempt += 1
+                        buf = tool_buffers.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                        if inc_id:
+                            buf["id"] = inc_id
+                        if tc.function is not None:
+                            if tc.function.name:
+                                buf["name"] += str(tc.function.name)
+                            if tc.function.arguments:
+                                buf["arguments"] += str(tc.function.arguments)
+
+            tool_calls = [
+                ToolCallRequest(
+                    id=buf["id"] or f"call_{uuid.uuid4().hex[:8]}",
+                    name=buf["name"],
+                    arguments=_parse_tool_args(buf["arguments"]),
+                )
+                for _, buf in sorted(tool_buffers.items())
+            ]
+            final_resp = _finalize_response(
+                content="".join(content_parts),
+                reasoning="".join(reasoning_parts),
+                tool_calls=tool_calls,
+                usage=usage,
+                model=model,
+                latency_ms=(time.perf_counter() - started) * 1000.0,
+                finish_reason=finish_reason,
+            )
+            self._record_span_usage(
+                span,
+                final_resp.usage,
+                reasoning_chars=len(final_resp.reasoning_content),
+                model=final_resp.model,
+                content=final_resp.content,
+                extra={"llm.tool_call_count": len(final_resp.tool_calls)},
+            )
+            yield StreamChunk(event_type="final", response=final_resp)
 
     def _embedding_api_key(self) -> str:
         if self.settings.embedding_api_key:
             return self.settings.embedding_api_key
         llm_u, emb_u = (
-            httpx.URL(self.settings.llm_base_url),
-            httpx.URL(self.settings.embedding_base_url),
+            urlsplit(self.settings.llm_base_url),
+            urlsplit(self.settings.embedding_base_url),
         )
-        if (llm_u.scheme, llm_u.host, llm_u.port) == (emb_u.scheme, emb_u.host, emb_u.port):
-            return self.settings.llm_api_key
-        return ""
+        return (
+            self.settings.llm_api_key
+            if (llm_u.scheme, llm_u.hostname, llm_u.port)
+            == (emb_u.scheme, emb_u.hostname, emb_u.port)
+            else ""
+        )
 
     def embed(self, texts: list[str]) -> list[list[float]] | None:
         if not self.settings.embeddings_enabled or not texts:
             return None
-        t = min(15.0, self.settings.llm_timeout_seconds)
-        with get_tracer().start_span(
-            "llm.embed",
-            kind="llm",
-            attributes={
-                "llm.stage": "embedding",
-                "llm.model": self.settings.embedding_model,
-                "llm.batch_size": len(texts),
-            },
-        ) as span:
-            data, _ = self._post_with_retry(
-                url=f"{self.settings.embedding_base_url}/embeddings",
-                api_key=self._embedding_api_key(),
-                payload={"model": self.settings.embedding_model, "input": texts},
-                max_retries=0,
-                timeout=httpx.Timeout(t, connect=min(3.0, t)),
+        api_key = self._embedding_api_key()
+        attrs = {
+            "llm.stage": "embedding",
+            "llm.model": self.settings.embedding_model,
+            "llm.batch_size": len(texts),
+        }
+        with get_tracer().start_span("llm.embed", kind="llm", attributes=attrs) as span:
+            resp = self._embed_client(api_key).embeddings.create(
+                model=self.settings.embedding_model, input=texts, **_auth_kwargs(api_key)
             )
-            items = sorted(data.get("data") or [], key=lambda item: item.get("index", 0))
-            vectors = [list(map(float, item["embedding"])) for item in items]
+            _check_model_error(resp)
+            items = sorted(resp.data or [], key=lambda item: item.index)
+            vectors = [list(map(float, item.embedding)) for item in items]
             span.set_attribute("llm.vector_count", len(vectors))
             return vectors
+
+
+LLMClient = OpenAICompatibleClient
